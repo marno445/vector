@@ -1,5 +1,5 @@
 /**
- * VECTOR Chess Analysis Overlay — v2.6.0
+ * VECTOR Chess Analysis Overlay — v2.7.0
  *
  * Updates in v2.2.0:
  *  - Removed separate VECTOR badge text button; profile pill now toggles the popup
@@ -597,20 +597,24 @@
      * Detect game-over states rendered in DOM (resignation flag, modal text, timeout, draw).
      * Returns { over: true, reason: 'resign'|'timeout'|'checkmate'|'stalemate'|'draw'|'abandoned', label } or null.
      */
+    formatClock(sec) {
+      if (sec === null || !Number.isFinite(sec) || sec < 0) return '—';
+      if (sec < 10) return '0:0' + sec.toFixed(1);
+      const total = Math.floor(sec);
+      const h = Math.floor(total / 3600);
+      const m = Math.floor((total % 3600) / 60);
+      const s = total % 60;
+      if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+      return `${m}:${String(s).padStart(2, '0')}`;
+    }
+
+    /**
+     * Detect game-over states + win/lose/draw outcome.
+     * Returns { over: true, outcome: 'win'|'lose'|'draw'|null, reason, label } or null.
+     */
     detectGameResult() {
       try {
-        // 1. Check board resignation flag icon (red flag on king in Chess.com)
-        const bd = this.getBoard();
-        if (bd) {
-          const flagEl = bd.querySelector(
-            '[class*="resign"], [class*="icon-flag"], [class*="white-flag"], [class*="red-flag"], .game-over-icon-resign, [data-cy*="resign"]'
-          );
-          if (flagEl) {
-            return { over: true, reason: 'resign', label: 'Lawan menyerah' };
-          }
-        }
-
-        // 2. Check game-over modal / header / status banner text
+        // 1. Check game-over modal / header text first (most explicit win/lose/draw signal)
         const textSelectors = [
           '.game-over-modal-content',
           '.game-over-header-component',
@@ -623,12 +627,54 @@
           if (!el) continue;
           const t = (el.textContent || '').toLowerCase();
           if (!t) continue;
-          if (/resign|menyerah|gave up/.test(t)) return { over: true, reason: 'resign', label: 'Lawan menyerah' };
-          if (/on time|waktu habis|timeout|flagged/.test(t)) return { over: true, reason: 'timeout', label: 'Waktu habis' };
-          if (/abandon|meninggalkan/.test(t)) return { over: true, reason: 'abandoned', label: 'Lawan keluar' };
-          if (/checkmate|skakmat/.test(t)) return { over: true, reason: 'checkmate', label: 'Checkmate' };
-          if (/stalemate|pat/.test(t)) return { over: true, reason: 'stalemate', label: 'Stalemate' };
-          if (/draw|seri|remis/.test(t)) return { over: true, reason: 'draw', label: 'Seri / Draw' };
+          let outcome = null;
+          if (/you won|kamu menang|victory|won by/.test(t)) outcome = 'win';
+          else if (/you lost|kamu kalah|defeat|lost by/.test(t)) outcome = 'lose';
+          else if (/draw|seri|remis|stalemate/.test(t)) outcome = 'draw';
+
+          if (/resign|menyerah|gave up/.test(t)) {
+            const label = outcome === 'lose' ? 'LOSE • Menyerah' : (outcome === 'win' ? 'WIN • Lawan menyerah' : 'Lawan menyerah');
+            return { over: true, outcome: outcome || 'win', reason: 'resign', label };
+          }
+          if (/on time|waktu habis|timeout|flagged/.test(t)) {
+            const label = outcome === 'lose' ? 'LOSE • Waktu habis' : (outcome === 'win' ? 'WIN • Menang waktu' : 'Waktu habis');
+            return { over: true, outcome, reason: 'timeout', label };
+          }
+          if (/abandon|meninggalkan/.test(t)) {
+            const label = outcome === 'win' ? 'WIN • Lawan keluar' : (outcome === 'lose' ? 'LOSE • Keluar' : 'Game selesai');
+            return { over: true, outcome, reason: 'abandoned', label };
+          }
+          if (/checkmate|skakmat/.test(t)) {
+            const label = outcome === 'win' ? 'WIN • Checkmate' : (outcome === 'lose' ? 'LOSE • Checkmate' : 'Checkmate');
+            return { over: true, outcome, reason: 'checkmate', label };
+          }
+          if (/stalemate|pat|draw|seri|remis/.test(t)) {
+            return { over: true, outcome: 'draw', reason: 'draw', label: 'DRAW • Seri' };
+          }
+          if (outcome) {
+            return { over: true, outcome, reason: 'ended', label: outcome === 'win' ? 'WIN' : (outcome === 'lose' ? 'LOSE' : 'DRAW') };
+          }
+        }
+
+        // 2. Fallback: board resignation flag icon (red flag on king in Chess.com)
+        const bd = this.getBoard();
+        if (bd) {
+          const flagEl = bd.querySelector(
+            '[class*="resign"], [class*="icon-flag"], [class*="white-flag"], [class*="red-flag"], .game-over-icon-resign, [data-cy*="resign"]'
+          );
+          if (flagEl) {
+            // Check whether flag sits in the bottom half (my king) or top half (opponent king)
+            let outcome = null;
+            try {
+              const bRect = bd.getBoundingClientRect();
+              const fRect = flagEl.getBoundingClientRect();
+              if (bRect.height > 0 && fRect.height > 0) {
+                outcome = (fRect.top + fRect.height / 2) < (bRect.top + bRect.height / 2) ? 'win' : 'lose';
+              }
+            } catch (_) {}
+            const label = outcome === 'lose' ? 'LOSE • Menyerah' : 'WIN • Lawan menyerah';
+            return { over: true, outcome: outcome || 'win', reason: 'resign', label };
+          }
         }
       } catch (e) {
         this._errors.capture('DETECT_GAME_RESULT', e);
@@ -1517,6 +1563,8 @@
         + '<span id="cv-username" style="font:700 12.5px system-ui;color:#f8fafc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:118px;">Player</span>'
         + '<span id="cv-elo" style="font:700 11px system-ui;color:#d8b4fe;background:rgba(168,85,247,.18);padding:2px 7px;border-radius:999px;border:1px solid rgba(168,85,247,.38);">—</span>'
         + '</div>'
+        + '<span id="cv-pill-clock" style="font:700 10.5px ui-monospace,monospace;color:#e2e8f0;background:rgba(255,255,255,.08);padding:2px 6px;border-radius:999px;border:1px solid rgba(255,255,255,.14);">—</span>'
+        + '<span id="cv-pill-result" style="display:none;font:800 9px system-ui;padding:2px 6px;border-radius:999px;letter-spacing:.4px;"></span>'
         + '<span id="cv-lvl-tag" style="font:700 9px system-ui;color:#e9d5ff;background:rgba(255,255,255,.08);padding:2px 7px;border-radius:999px;border:1px solid rgba(255,255,255,.12);letter-spacing:.5px;">AUTO</span>';
 
       // Popup card (hidden initially, morphs smoothly when pill is clicked)
@@ -1552,7 +1600,14 @@
         + '<span style="font-size:8.5px;color:#94a3b8;letter-spacing:.6px;font-weight:700;">STATUS</span>'
         + '<span id="cv-engine-info" style="font-size:8.5px;color:#94a3b8;">ChessDB + SF</span>'
         + '</div>'
+        + '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">'
         + '<div id="cv-popup-status" style="font-weight:700;color:#4ade80;font-size:12.5px;">Aktif</div>'
+        + '<span id="cv-popup-clock" style="font:700 11px ui-monospace,monospace;color:#e2e8f0;background:rgba(255,255,255,.08);padding:1px 6px;border-radius:6px;">—</span>'
+        + '</div>'
+        + '<div id="cv-wld-row" style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;font:700 9px system-ui;color:#94a3b8;">'
+        + '<span id="cv-outcome-badge" style="padding:1px 6px;border-radius:999px;background:rgba(255,255,255,.06);color:#94a3b8;">LIVE</span>'
+        + '<span id="cv-wld-stats">W:0  L:0  D:0</span>'
+        + '</div>'
         + '</div>'
         // Top 3 engine moves
         + '<div id="cv-top-moves" style="display:flex;flex-direction:column;gap:4px;"></div>'
@@ -2082,6 +2137,55 @@
       if (ps) { ps.textContent = text; ps.style.color = color; }
     }
 
+    updateClock(sec) {
+      const text = this._board.formatClock(sec);
+      let color = '#e2e8f0';
+      if (sec !== null && Number.isFinite(sec)) {
+        if (sec <= 15) color = '#f87171';
+        else if (sec <= 35) color = '#fbbf24';
+      }
+      const pClk = this._pill.querySelector('#cv-pill-clock');
+      const popClk = this._popup.querySelector('#cv-popup-clock');
+      if (pClk) { pClk.textContent = text; pClk.style.color = color; }
+      if (popClk) { popClk.textContent = text; popClk.style.color = color; }
+    }
+
+    updateOutcome(outcome, wld) {
+      const pillRes = this._pill.querySelector('#cv-pill-result');
+      const badge = this._popup.querySelector('#cv-outcome-badge');
+      const stats = this._popup.querySelector('#cv-wld-stats');
+      if (stats && wld) stats.textContent = `W:${wld.win}  L:${wld.lose}  D:${wld.draw}`;
+
+      const styles = {
+        win:  { text: 'WIN',  bg: 'rgba(74,222,128,.20)', fg: '#4ade80', bd: 'rgba(74,222,128,.45)' },
+        lose: { text: 'LOSE', bg: 'rgba(248,113,113,.20)', fg: '#f87171', bd: 'rgba(248,113,113,.45)' },
+        draw: { text: 'DRAW', bg: 'rgba(251,191,36,.20)', fg: '#fbbf24', bd: 'rgba(251,191,36,.45)' }
+      };
+      const st = styles[outcome];
+      if (pillRes) {
+        if (!st) {
+          pillRes.style.display = 'none';
+        } else {
+          pillRes.style.display = 'inline-block';
+          pillRes.textContent = st.text;
+          pillRes.style.background = st.bg;
+          pillRes.style.color = st.fg;
+          pillRes.style.border = `1px solid ${st.bd}`;
+        }
+      }
+      if (badge) {
+        if (!st) {
+          badge.textContent = 'LIVE';
+          badge.style.background = 'rgba(255,255,255,.06)';
+          badge.style.color = '#94a3b8';
+        } else {
+          badge.textContent = st.text;
+          badge.style.background = st.bg;
+          badge.style.color = st.fg;
+        }
+      }
+    }
+
     updateEngineInfo() {
       const ei = this._popup.querySelector('#cv-engine-info');
       if (ei) ei.textContent = this._engine.getStatusSummary();
@@ -2284,6 +2388,8 @@
   let debounceTimer = 0;
   let loopTimer = 0;
   let myTurnStartedAt = null;
+  let lastOutcomeKey = null;
+  let sessionWld = { win: 0, lose: 0, draw: 0 };
   const STABLE_FRAMES = 2;
 
   const ui = new OverlayUI(boardDetector, settings, engineManager, cleanup, errors, {
@@ -2292,6 +2398,8 @@
       ui.updateMoveHistory(fenManager.getMoveHistory());
       ui.updateHumanCheck(humanCheck.getSummary());
       ui.updatePersona(analysisManager.getPersona());
+      ui.updateClock(boardDetector.readMyClockSeconds());
+      ui.updateOutcome(lastOutcomeKey ? lastOutcomeKey.split(':')[0] : null, sessionWld);
     },
     onReset: () => {
       fenManager.reset();
@@ -2342,10 +2450,21 @@
       return;
     }
 
+    const liveClockSec = boardDetector.readMyClockSeconds();
+    ui.updateClock(liveClockSec);
+
     const gameRes = boardDetector.detectGameResult();
     if (gameRes && gameRes.over) {
       analysisManager.cancelActive();
       ui.clearArrows();
+      if (gameRes.outcome) {
+        const outKey = `${gameRes.outcome}:${fenManager.getCurrentFen() || 'dom'}`;
+        if (outKey !== lastOutcomeKey) {
+          lastOutcomeKey = outKey;
+          if (sessionWld[gameRes.outcome] !== undefined) sessionWld[gameRes.outcome]++;
+        }
+        ui.updateOutcome(gameRes.outcome, sessionWld);
+      }
       ui.setStatus(gameRes.label);
       return;
     }
@@ -2392,8 +2511,32 @@
       }
     }
 
-    if (sync.status && sync.status.checkmate) { lastAnalyzedPlacement = placement; ui.clearArrows(); ui.setStatus('Checkmate'); return; }
-    if (sync.status && sync.status.stalemate) { lastAnalyzedPlacement = placement; ui.clearArrows(); ui.setStatus('Stalemate'); return; }
+    if (sync.status && sync.status.checkmate) {
+      lastAnalyzedPlacement = placement;
+      analysisManager.cancelActive();
+      ui.clearArrows();
+      const out = sync.turn === myColor ? 'lose' : 'win';
+      const outKey = `${out}:${sync.fen}`;
+      if (outKey !== lastOutcomeKey) { lastOutcomeKey = outKey; sessionWld[out]++; }
+      ui.updateOutcome(out, sessionWld);
+      ui.setStatus(out === 'win' ? 'WIN • Checkmate' : 'LOSE • Checkmate');
+      return;
+    }
+    if (sync.status && sync.status.stalemate) {
+      lastAnalyzedPlacement = placement;
+      analysisManager.cancelActive();
+      ui.clearArrows();
+      const outKey = `draw:${sync.fen}`;
+      if (outKey !== lastOutcomeKey) { lastOutcomeKey = outKey; sessionWld.draw++; }
+      ui.updateOutcome('draw', sessionWld);
+      ui.setStatus('DRAW • Stalemate');
+      return;
+    }
+    if (lastOutcomeKey) {
+      // New active position started -> reset LIVE indicator while keeping W/L/D totals
+      lastOutcomeKey = null;
+      ui.updateOutcome(null, sessionWld);
+    }
 
     if (sync.turn !== myColor) {
       lastAnalyzedPlacement = placement;
@@ -2500,7 +2643,7 @@
   ensureChessJs();
 
   window.__cv = {
-    version: '2.6.0',
+    version: '2.7.0',
     stop,
     getState: () => ({
       paused,
@@ -2508,6 +2651,7 @@
       moveHistory: fenManager.getMoveHistory(),
       humanCheck: humanCheck.getSummary(),
       persona: analysisManager.getPersona(),
+      wld: { ...sessionWld },
       engineState: engineManager.connectionState,
       engineSource: engineManager.lastSource,
       resources: cleanup.stats(),
