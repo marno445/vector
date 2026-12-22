@@ -684,6 +684,32 @@
       this._clockStarted = false;
     }
 
+    /**
+     * Detect active turn directly from Chess.com clock turn highlight.
+     * Returns true (my turn), false (opponent's turn), or null (unknown).
+     */
+    isMyTurnByClock() {
+      try {
+        const mySel = [
+          '.clock-bottom.clock-player-turn',
+          '.clock-bottom [class*="clock-player-turn"]',
+          '[class*="clock-bottom"][class*="clock-player-turn"]',
+          '.player-bottom [class*="clock-player-turn"]',
+          '.player-bottom [class*="clock-active"]'
+        ];
+        const oppSel = [
+          '.clock-top.clock-player-turn',
+          '.clock-top [class*="clock-player-turn"]',
+          '[class*="clock-top"][class*="clock-player-turn"]',
+          '.player-top [class*="clock-player-turn"]',
+          '.player-top [class*="clock-active"]'
+        ];
+        for (const s of mySel) { if (document.querySelector(s)) return true; }
+        for (const s of oppSel) { if (document.querySelector(s)) return false; }
+      } catch (_) {}
+      return null;
+    }
+
     formatClock(sec) {
       if (sec === null || !Number.isFinite(sec) || sec < 0) return '—';
       if (sec < 10) return '0:0' + sec.toFixed(1);
@@ -1014,6 +1040,18 @@
         status: this._core.getGameStatus(this._syncedFen),
         error: null
       };
+    }
+
+    forceTurn(turn) {
+      if (!this._core.isReady() || !this._syncedFen || (turn !== 'w' && turn !== 'b')) return null;
+      const parts = this._syncedFen.split(' ');
+      if (parts[1] === turn) return this._syncedFen;
+      const candidate = `${parts[0]} ${turn} ${parts[2] || '-'} - 0 ${parts[5] || '1'}`;
+      if (!this._core.validateFen(candidate).valid) return null;
+      if (!this._core.loadFen(candidate)) return null;
+      this._syncedFen = this._core.getFen();
+      this._uncertainMetadata = true;
+      return this._syncedFen;
     }
 
     getCurrentFen() { return this._syncedFen; }
@@ -1848,6 +1886,7 @@
     }
 
     isEnabled() { return this._enabled; }
+    isBusy() { return this._busy; }
 
     setEnabled(v) {
       const next = Boolean(v);
@@ -1923,14 +1962,18 @@
 
     _elementAtPoint(x, y) {
       const panel = document.getElementById('cv-panel');
-      const prevPE = panel ? panel.style.pointerEvents : '';
+      const popup = document.getElementById('cv-popup');
+      const prevPanelPE = panel ? panel.style.pointerEvents : '';
+      const prevPopupPE = popup ? popup.style.pointerEvents : '';
       if (panel) panel.style.pointerEvents = 'none';
+      if (popup) popup.style.pointerEvents = 'none';
       try {
         return document.elementFromPoint(x, y);
       } catch (_) {
         return null;
       } finally {
-        if (panel) panel.style.pointerEvents = prevPE;
+        if (panel) panel.style.pointerEvents = prevPanelPE;
+        if (popup) popup.style.pointerEvents = prevPopupPE;
       }
     }
 
@@ -2233,7 +2276,7 @@
       }
 
       if (!uciMove || !/^[a-h][1-8][a-h][1-8][qrbn]?$/i.test(uciMove)) return false;
-      if (fen && fen === this._lastFen && Date.now() - this._lastAt < 2500) return false;
+      if (fen && fen === this._lastFen && Date.now() - this._lastAt < 650) return false;
 
       const uci = uciMove.toLowerCase();
       const from = uci.slice(0, 2);
@@ -2299,6 +2342,8 @@
           boardRect: this._board.getBoardRect(),
           flipped: this._board.isFlipped()
         });
+        // Allow quick automatic retry on the next tick
+        this._lastFen = null;
         if (this._failCount >= 10) {
           this._enabled = false;
           this._errors.capture('AUTO_MOVE_DISABLED', 'Too many consecutive failures (10)');
@@ -3205,6 +3250,9 @@
       }, 220);
     }
 
+    isPopupOpen() { return Boolean(this._popupOpen); }
+    isDragging() { return Boolean(this._dragState); }
+
     dispose() {
       if (this._injectedBadgeEl && this._injectedBadgeEl.parentNode) {
         this._injectedBadgeEl.parentNode.removeChild(this._injectedBadgeEl);
@@ -3242,6 +3290,7 @@
   let debounceTimer = 0;
   let loopTimer = 0;
   let myTurnStartedAt = null;
+  let pendingAutoMove = null;
   let lastOutcomeKey = null;
   let sessionWld = { win: 0, lose: 0, draw: 0 };
   const STABLE_FRAMES = 2;
@@ -3261,6 +3310,7 @@
       humanCheck.reset();
       analysisManager.resetCache();
       autoMove.reset();
+      pendingAutoMove = null;
       seenPlacement = null;
       lastAnalyzedPlacement = null;
       stableCount = 0;
@@ -3278,6 +3328,7 @@
       if (paused) {
         analysisManager.cancelActive();
         autoMove.cancelPending();
+        pendingAutoMove = null;
         ui.clearArrows();
         ui.setStatus('Paused');
       } else {
@@ -3355,6 +3406,7 @@
     else {
       seenPlacement = placement;
       stableCount = 0;
+      pendingAutoMove = null;
       autoMove.cancelPending();
       analysisManager.cancelActive();
     }
@@ -3363,11 +3415,43 @@
     const isFastClock = currentClock !== null && currentClock <= 65;
     const neededStable = isFastClock ? 1 : STABLE_FRAMES;
     if (!force && stableCount < neededStable) return;
-    if (!force && placement === lastAnalyzedPlacement) return;
 
     const myColor = boardDetector.isFlipped() ? 'b' : 'w';
+    const clockTurn = boardDetector.isMyTurnByClock();
+
+    if (!force && placement === lastAnalyzedPlacement) {
+      // Recover automatically if clock clearly highlights our turn while FEN turn got desynced
+      const curFen = fenManager.getCurrentFen();
+      if (clockTurn === true && curFen && curFen.split(' ')[1] !== myColor) {
+        fenManager.forceTurn(myColor);
+        lastAnalyzedPlacement = null;
+      } else {
+        // Retry queued auto-move automatically once popup is closed / unblocked
+        if (autoMove.isEnabled() && pendingAutoMove && pendingAutoMove.placement === placement && !autoMove.isBusy()) {
+          if (!ui.isPopupOpen() && !ui.isDragging()) {
+            autoMove.execute(pendingAutoMove.uci, pendingAutoMove.fen, currentClock).then(ok => {
+              if (ok && pendingAutoMove && pendingAutoMove.placement === placement) {
+                pendingAutoMove = null;
+              }
+            });
+          }
+        }
+        return;
+      }
+    }
+
     const sync = fenManager.syncPlacement(placement, rd.map, myColor);
     if (sync.error || !sync.fen) { ui.setStatus('Posisi tidak valid'); return; }
+
+    // If clock explicitly says it's our turn but FEN guessed opponent's turn, realign it
+    if (clockTurn === true && sync.turn !== myColor) {
+      const fixedFen = fenManager.forceTurn(myColor);
+      if (fixedFen) {
+        sync.fen = fixedFen;
+        sync.turn = myColor;
+        sync.status = chessCore.getGameStatus(fixedFen);
+      }
+    }
 
     // Record move history & Human Check metric whenever WE just played a move
     if (sync.moveApplied) {
@@ -3424,6 +3508,7 @@
 
     if (sync.turn !== myColor) {
       lastAnalyzedPlacement = placement;
+      pendingAutoMove = null;
       autoMove.cancelPending();
       analysisManager.cancelActive();
       ui.clearArrows();
@@ -3471,7 +3556,14 @@
     ui.setStatus((sync.status && sync.status.inCheck ? 'Giliranmu (Skak!)' : 'Giliranmu') + clkStr);
 
     if (autoMove.isEnabled() && result.moves && result.moves[0] && result.moves[0].move) {
-      autoMove.execute(result.moves[0].move, sync.fen, myClockSec);
+      pendingAutoMove = { uci: result.moves[0].move, fen: sync.fen, placement };
+      if (!ui.isPopupOpen() && !ui.isDragging()) {
+        autoMove.execute(pendingAutoMove.uci, pendingAutoMove.fen, myClockSec).then(ok => {
+          if (ok && pendingAutoMove && pendingAutoMove.placement === placement) {
+            pendingAutoMove = null;
+          }
+        });
+      }
     }
   }
 
