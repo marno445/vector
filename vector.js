@@ -1,5 +1,5 @@
 /**
- * VECTOR Chess Analysis Overlay — v2.7.0
+ * VECTOR Chess Analysis Overlay — v2.8.0
  *
  * Updates in v2.2.0:
  *  - Removed separate VECTOR badge text button; profile pill now toggles the popup
@@ -597,6 +597,91 @@
      * Detect game-over states rendered in DOM (resignation flag, modal text, timeout, draw).
      * Returns { over: true, reason: 'resign'|'timeout'|'checkmate'|'stalemate'|'draw'|'abandoned', label } or null.
      */
+    /**
+     * Read opponent's top clock timer in seconds (returns null if unavailable).
+     */
+    readOpponentClockSeconds() {
+      try {
+        const selectors = [
+          '.clock-top .clock-time-monospace',
+          '.clock-top',
+          '[class*="clock-top"]',
+          '[data-cy="clock-top"]',
+          '.player-top [class*="clock"]',
+          '[class*="player-top"] [class*="clock"]'
+        ];
+        for (const sel of selectors) {
+          const el = document.querySelector(sel);
+          if (!el) continue;
+          const sec = this.parseClockSeconds(el.textContent || '');
+          if (sec !== null && sec >= 0 && sec <= 86400) return sec;
+        }
+        const bRect = this.getBoardRect();
+        if (bRect) {
+          const clocks = document.querySelectorAll('[class*="clock"]');
+          for (let i = 0; i < clocks.length; i++) {
+            const el = clocks[i];
+            const r = el.getBoundingClientRect();
+            if (!r.width || !r.height) continue;
+            if (r.bottom > bRect.top + 18) continue;
+            const sec = this.parseClockSeconds(el.textContent || '');
+            if (sec !== null && sec >= 0 && sec <= 86400) return sec;
+          }
+        }
+      } catch (e) {
+        this._errors.capture('READ_OPP_CLOCK', e);
+      }
+      return null;
+    }
+
+    /**
+     * Returns true once either player's clock has started ticking or carries an active-turn class.
+     */
+    isAnyClockRunning(mySec, oppSec) {
+      const my = mySec !== undefined ? mySec : this.readMyClockSeconds();
+      const opp = oppSec !== undefined ? oppSec : this.readOpponentClockSeconds();
+
+      // Check active clock class in DOM (e.g., Chess.com clock-player-turn)
+      try {
+        const active = document.querySelector(
+          '.clock-player-turn, [class*="clock-player-turn"], [class*="clock-active"]'
+        );
+        if (active && (my !== null || opp !== null)) {
+          // If clocks actually differ from initial equal value or have ticked, definitely running
+          if (this._clockTrack && (
+            (my !== null && this._clockTrack.my !== null && my !== this._clockTrack.my) ||
+            (opp !== null && this._clockTrack.opp !== null && opp !== this._clockTrack.opp)
+          )) {
+            this._clockStarted = true;
+          }
+        }
+      } catch (_) {}
+
+      if (this._clockTrack) {
+        const myChanged = my !== null && this._clockTrack.my !== null && my < this._clockTrack.my;
+        const oppChanged = opp !== null && this._clockTrack.opp !== null && opp < this._clockTrack.opp;
+        if (myChanged || oppChanged) {
+          this._clockStarted = true;
+        }
+      }
+
+      if (my !== null || opp !== null) {
+        this._clockTrack = { my, opp };
+      }
+
+      // If both clocks exist and differ from each other mid-game, timer has started
+      if (my !== null && opp !== null && Math.abs(my - opp) >= 1) {
+        this._clockStarted = true;
+      }
+
+      return Boolean(this._clockStarted);
+    }
+
+    resetClockTracking() {
+      this._clockTrack = null;
+      this._clockStarted = false;
+    }
+
     formatClock(sec) {
       if (sec === null || !Number.isFinite(sec) || sec < 0) return '—';
       if (sec < 10) return '0:0' + sec.toFixed(1);
@@ -2403,6 +2488,7 @@
     },
     onReset: () => {
       fenManager.reset();
+      boardDetector.resetClockTracking();
       humanCheck.reset();
       analysisManager.resetCache();
       seenPlacement = null;
@@ -2465,6 +2551,7 @@
         }
         ui.updateOutcome(gameRes.outcome, sessionWld);
       }
+      boardDetector.resetClockTracking();
       ui.setStatus(gameRes.label);
       return;
     }
@@ -2536,6 +2623,16 @@
       // New active position started -> reset LIVE indicator while keeping W/L/D totals
       lastOutcomeKey = null;
       ui.updateOutcome(null, sessionWld);
+    }
+
+    // Gate arrows: only show once either player's clock has started running
+    const oppClockSec = boardDetector.readOpponentClockSeconds();
+    const clockRunning = boardDetector.isAnyClockRunning(liveClockSec, oppClockSec);
+    if (!clockRunning) {
+      analysisManager.cancelActive();
+      ui.clearArrows();
+      ui.setStatus('Menunggu timer jalan…');
+      return;
     }
 
     if (sync.turn !== myColor) {
@@ -2643,7 +2740,7 @@
   ensureChessJs();
 
   window.__cv = {
-    version: '2.7.0',
+    version: '2.8.0',
     stop,
     getState: () => ({
       paused,
