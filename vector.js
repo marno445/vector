@@ -1,5 +1,5 @@
 /**
- * VECTOR Chess Analysis Overlay — v2.5.0
+ * VECTOR Chess Analysis Overlay — v2.6.0
  *
  * Updates in v2.2.0:
  *  - Removed separate VECTOR badge text button; profile pill now toggles the popup
@@ -1056,10 +1056,10 @@
 
   class ChessDbAdapter {
     constructor() { this.name = 'ChessDB'; }
-    async query(fen, signal) {
+    async query(fen, signal, timeoutMs = 3200) {
       const url = 'https://www.chessdb.cn/cdb.php?action=queryall&board=' + encodeURIComponent(fen) + '&json=1';
       let res;
-      try { res = await fetchWithTimeout(url, 3200, signal); } catch (e) {
+      try { res = await fetchWithTimeout(url, timeoutMs, signal); } catch (e) {
         if (signal && signal.aborted) throw new DOMException('aborted', 'AbortError');
         if (e && e.name === 'AbortError') throw new EngineError('TIMEOUT', 'ChessDB timeout');
         throw new EngineError('NETWORK', e.message || 'Network error');
@@ -1079,10 +1079,10 @@
 
   class StockfishOnlineAdapter {
     constructor(depth = 12) { this.name = 'StockfishOnline'; this.depth = depth; }
-    async query(fen, signal) {
+    async query(fen, signal, timeoutMs = 4800) {
       const url = 'https://stockfish.online/api/s/v2.php?fen=' + encodeURIComponent(fen) + '&depth=' + this.depth;
       let res;
-      try { res = await fetchWithTimeout(url, 4800, signal); } catch (e) {
+      try { res = await fetchWithTimeout(url, timeoutMs, signal); } catch (e) {
         if (signal && signal.aborted) throw new DOMException('aborted', 'AbortError');
         if (e && e.name === 'AbortError') throw new EngineError('TIMEOUT', 'StockfishOnline timeout');
         throw new EngineError('NETWORK', e.message || 'Network error');
@@ -1117,7 +1117,7 @@
       this.lastError = null;
     }
 
-    async query(fen, signal) {
+    async query(fen, signal, options = {}) {
       const t0 = Date.now();
       this.connectionState = 'connecting';
       this.lastError = null;
@@ -1128,38 +1128,47 @@
         throw new EngineError('OFFLINE', this.lastError);
       }
 
+      const fastMode = Boolean(options && options.fastMode);
+      const cdbTimeout = fastMode ? 1800 : 3200;
+      const sfTimeout = fastMode ? 2600 : 4800;
+
       const controllers = [];
       const abortAll = () => { for (const c of controllers) { try { c.abort(); } catch (_) {} } };
-      const runTask = (adapter) => {
+      const runTask = (adapter, timeoutMs) => {
         const c = new AbortController();
         controllers.push(c);
         if (signal) {
           if (signal.aborted) c.abort();
           else signal.addEventListener('abort', () => { try { c.abort(); } catch (_) {} }, { once: true });
         }
-        return adapter.query(fen, c.signal);
+        return adapter.query(fen, c.signal, timeoutMs);
       };
 
-      const pCdb = runTask(this._chessDb);
-      const pSf = runTask(this._stockfishOnline);
+      const pCdb = runTask(this._chessDb, cdbTimeout);
+      const pSf = runTask(this._stockfishOnline, sfTimeout);
       pCdb.catch(() => {});
       pSf.catch(() => {});
 
       try {
-        // Prefer multi-move response (ChessDB) so Elo-based human variation has real candidates
-        const multiPromise = Promise.any([
-          pCdb.then(r => (r.moves.length >= 2 ? r : Promise.reject(new EngineError('SINGLE', 'single')))),
-          pSf.then(r => (r.moves.length >= 2 ? r : Promise.reject(new EngineError('SINGLE', 'single'))))
-        ]);
-        const cdbRes = await Promise.race([
-          multiPromise.catch(() => null),
-          pCdb.catch(() => null)
-        ]);
-        let result = (cdbRes && cdbRes.moves && cdbRes.moves.length >= 2) ? cdbRes : null;
-        if (!result) {
-          // Give ChessDB a short window to finish before falling back to single-move StockfishOnline
-          const singleSf = await pSf.catch(() => null);
-          result = (cdbRes && cdbRes.moves && cdbRes.moves.length) ? cdbRes : singleSf;
+        let result = null;
+        if (fastMode) {
+          // Bullet / <=65s: pure speed race — first valid response wins immediately
+          result = await Promise.any([pCdb, pSf]);
+        } else {
+          // Standard / rapid: prefer multi-move ChessDB response for richer candidate variety
+          const multiPromise = Promise.any([
+            pCdb.then(r => (r.moves.length >= 2 ? r : Promise.reject(new EngineError('SINGLE', 'single')))),
+            pSf.then(r => (r.moves.length >= 2 ? r : Promise.reject(new EngineError('SINGLE', 'single'))))
+          ]);
+          const cdbRes = await Promise.race([
+            multiPromise.catch(() => null),
+            pCdb.catch(() => null)
+          ]);
+          result = (cdbRes && cdbRes.moves && cdbRes.moves.length >= 2) ? cdbRes : null;
+          if (!result) {
+            const singleSf = await pSf.catch(() => null);
+            result = (cdbRes && cdbRes.moves && cdbRes.moves.length) ? cdbRes : singleSf;
+          }
         }
         if (!result || !result.moves || !result.moves.length) {
           throw new EngineError('API_FAILED', 'No valid moves from online engines');
@@ -1387,19 +1396,13 @@
         }
 
         if (!rawMoves) {
-          if (onStatus && cfg.humanTiming) {
-            const isLowTime = clockSeconds !== null && clockSeconds <= 35;
-            const seeMsgs = isLowTime ? ['Cepat…', 'Gas…'] : ['Cek…', 'Lihat…', 'Amati…', 'Sebentar…'];
-            onStatus(seeMsgs[Math.floor(Math.random() * seeMsgs.length)]);
-            const preMs = isLowTime ? (30 + Math.random() * 70) : (260 + Math.random() * 480);
-            await sleepAbortable(preMs, controller.signal);
-          }
-          if (myToken !== this._token || this._cleanup.stopped) return { ok: false, stale: true, moves: [] };
+          const fastMode = clockSeconds !== null && clockSeconds <= 65;
           if (onStatus) {
-            const thinkMsgs = ['Hitung…', 'Berpikir…', 'Analisis…'];
+            const thinkMsgs = fastMode ? ['Cepat…', 'Cek…'] : ['Hitung…', 'Berpikir…', 'Analisis…'];
             onStatus(thinkMsgs[Math.floor(Math.random() * thinkMsgs.length)]);
           }
-          const res = await this._engine.query(fen, controller.signal);
+          // Call API immediately with zero artificial pre-delay (overlaps network latency with thinking time)
+          const res = await this._engine.query(fen, controller.signal, { fastMode });
           if (myToken !== this._token || this._cleanup.stopped) return { ok: false, stale: true, moves: [] };
           const legal = this._core.filterLegalMoves(fen, res.moves);
           if (!legal.length) {
@@ -2363,7 +2366,10 @@
       analysisManager.cancelActive();
     }
 
-    if (!force && stableCount < STABLE_FRAMES) return;
+    const currentClock = boardDetector.readMyClockSeconds();
+    const isFastClock = currentClock !== null && currentClock <= 65;
+    const neededStable = isFastClock ? 1 : STABLE_FRAMES;
+    if (!force && stableCount < neededStable) return;
     if (!force && placement === lastAnalyzedPlacement) return;
 
     const myColor = boardDetector.isFlipped() ? 'b' : 'w';
@@ -2433,7 +2439,9 @@
 
   function scheduleDebouncedCheck() {
     cleanup.clearTimeout(debounceTimer);
-    debounceTimer = cleanup.setTimeout(() => processBoard(false), 120);
+    const clk = boardDetector.readMyClockSeconds();
+    const wait = (clk !== null && clk <= 65) ? 40 : 100;
+    debounceTimer = cleanup.setTimeout(() => processBoard(false), wait);
   }
 
   function attachBoardObserver() {
@@ -2454,7 +2462,9 @@
       tickNum++;
       if (tickNum % 3 === 0) ui.updateProfile(boardDetector.detectProfile());
       processBoard(false);
-      loopTimer = cleanup.setTimeout(step, 500);
+      const clk = boardDetector.readMyClockSeconds();
+      const interval = (clk !== null && clk <= 65) ? 200 : 420;
+      loopTimer = cleanup.setTimeout(step, interval);
     };
     loopTimer = cleanup.setTimeout(step, 400);
   }
@@ -2490,7 +2500,7 @@
   ensureChessJs();
 
   window.__cv = {
-    version: '2.5.0',
+    version: '2.6.0',
     stop,
     getState: () => ({
       paused,
