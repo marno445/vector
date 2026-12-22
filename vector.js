@@ -64,7 +64,8 @@
     arrowColors: ['#38bdf8', '#fbbf24', '#f87171'],
     overlayOpacity: 0.92,
     arrowThickness: 1.0,
-    humanTiming: true
+    humanTiming: true,
+    autoMove: false
   });
 
   const STORAGE_KEY = 'vector_chess_settings_v22';
@@ -283,6 +284,7 @@
       if (patch.overlayOpacity !== undefined) next.overlayOpacity = this._clamp(patch.overlayOpacity, 0.25, 1.0, next.overlayOpacity);
       if (patch.arrowThickness !== undefined) next.arrowThickness = this._clamp(patch.arrowThickness, 0.5, 2.0, next.arrowThickness);
       if (patch.humanTiming !== undefined) next.humanTiming = Boolean(patch.humanTiming);
+      if (patch.autoMove !== undefined) next.autoMove = Boolean(patch.autoMove);
       this._data = next;
       if (persist) this.save();
       return this.get();
@@ -1351,17 +1353,17 @@
     const t = Math.max(0, Math.min(1, (elo - 400) / 2400));
     const styles = ['aggressive', 'positional', 'tactical', 'balanced'];
     const style = styles[Math.floor(Math.random() * styles.length)];
-    // Realistic human-like variance calibrated by Elo (including occasional slight slips around 1500–2100)
-    const blunderRate = Math.max(0.015, Math.pow(1 - t, 1.8) * 0.32);
-    const inaccuracyRate = Math.max(0.08, 0.16 + Math.pow(1 - t, 1.35) * 0.48);
+    // Realistic human-like variance: avoid spamming Top-1 while keeping solid play
+    const blunderRate = Math.max(0.04, Math.pow(1 - t, 1.55) * 0.28);
+    const inaccuracyRate = Math.max(0.28, 0.34 + Math.pow(1 - t, 1.2) * 0.34);
     return {
       blunderRate,
       inaccuracyRate,
       style,
       aggression: style === 'aggressive' ? 0.7 : (style === 'tactical' ? 0.8 : 0.3 + Math.random() * 0.3),
-      speed: 0.75 + Math.random() * 0.75 + t * 0.45,
-      variety: 0.4 + Math.random() * 0.45,
-      timeConsistency: 0.32 + Math.random() * 0.4
+      speed: 0.68 + Math.random() * 0.52,
+      variety: 0.58 + Math.random() * 0.34,
+      timeConsistency: 0.14 + Math.random() * 0.22
     };
   }
   function isTacticalMove(uci, map) {
@@ -1389,34 +1391,35 @@
   }
   function computeThinkTime(complexity, map, persona, recentTimes, clockSeconds = null) {
     const pCount = Object.keys(map || {}).length;
-    const phaseMult = pCount > 26 ? 0.58 : (pCount > 10 ? 1.15 : 0.95);
-    const base = 1150 * persona.speed;
+    const phaseMult = pCount > 26 ? 0.52 : (pCount > 10 ? 1.05 : 0.85);
+    const base = 620 * persona.speed;
     const recentAvg = recentTimes.length ? recentTimes.reduce((a, b) => a + b, 0) / recentTimes.length : base;
-    const pull = persona.timeConsistency * 0.35;
-    let target = (base * (1 + complexity * 2.2) * phaseMult) * (1 - pull) + recentAvg * pull;
-    target *= 0.68 + Math.random() * 0.64;
-    if (complexity < 0.28 && Math.random() < 0.14) target = 380 + Math.random() * 340;
-    if (complexity > 0.62 && Math.random() < 0.22) target *= 1.6 + Math.random() * 0.55;
+    const pull = persona.timeConsistency * 0.22;
+    let target = (base * (0.85 + complexity * 1.9) * phaseMult) * (1 - pull) + recentAvg * pull;
+    target *= 0.48 + Math.random() * 0.92;
+    // Mix quick intuitive moves and occasional short pauses for natural human rhythm
+    if (complexity < 0.42 && Math.random() < 0.28) target = 180 + Math.random() * 240;
+    if (complexity > 0.58 && Math.random() < 0.18) target *= 1.45 + Math.random() * 0.65;
 
-    // Clock-aware speed scaling so low time never causes flagging
-    let minMs = 350;
-    let maxMs = 7800;
+    // Faster ceiling + clock-aware speed scaling so low time never causes flagging
+    let minMs = 160;
+    let maxMs = 3400;
     if (clockSeconds !== null && Number.isFinite(clockSeconds)) {
       if (clockSeconds <= 15) {
-        target *= 0.14;
-        minMs = 90;
-        maxMs = 340;
+        target *= 0.18;
+        minMs = 80;
+        maxMs = 220;
       } else if (clockSeconds <= 35) {
-        target *= 0.30;
-        minMs = 140;
-        maxMs = 850;
+        target *= 0.34;
+        minMs = 120;
+        maxMs = 480;
       } else if (clockSeconds <= 90) {
-        target *= 0.55;
-        minMs = 240;
-        maxMs = 2200;
+        target *= 0.58;
+        minMs = 180;
+        maxMs = 1200;
       } else if (clockSeconds <= 180) {
-        target *= 0.78;
-        maxMs = 4600;
+        target *= 0.80;
+        maxMs = 2400;
       }
     }
     return Math.max(minMs, Math.min(maxMs, Math.round(target)));
@@ -1478,22 +1481,27 @@
       if (lines.length === 1) return lines[0];
       lines.forEach(l => { if (typeof l.win !== 'number') l.win = winProb(l.cp || 0); });
       const best = lines[0], p = this._persona;
-      // Occasional blunder / mistake scaled by Elo
+      // Occasional human mistake / oversight scaled by Elo
       if (Math.random() < p.blunderRate && lines.length >= 3) {
-        const pool = lines.slice(1, Math.min(6, lines.length));
+        const pool = lines.slice(1, Math.min(7, lines.length));
         const tactical = pool.filter(l => isTacticalMove(l.move, map));
         const pick = (tactical.length && Math.random() < p.aggression + 0.15) ? tactical : pool;
         return pick[Math.floor(Math.random() * pick.length)];
       }
-      // Realistic inaccuracy (accepts slight CP drop for natural human Top-1% and ACPL)
+      // Natural inaccuracy (keeps Top-1% and ACPL closer to human range without throwing games)
       if (Math.random() < p.inaccuracyRate && lines.length >= 2) {
-        const maxWinDrop = 4 + p.variety * 8;
+        const maxWinDrop = 6 + p.variety * 10;
         const cands = lines.slice(1).filter(l => (best.win - l.win) <= maxWinDrop);
-        if (cands.length >= 1) return weightedPickByWin(cands, p.variety + 0.25);
+        if (cands.length >= 1) return weightedPickByWin(cands, p.variety + 0.35);
         return lines[1];
       }
-      if (lines.length >= 2 && (best.win - lines[1].win) < 2.2 && Math.random() < p.variety * 0.55) {
-        return lines[1];
+      // Even on normal turns, mix close alternative moves rather than spamming #1
+      if (lines.length >= 2) {
+        const closePool = lines.slice(0, Math.min(4, lines.length)).filter(l => (best.win - l.win) <= 4.5);
+        if (closePool.length >= 2 && Math.random() < 0.58) {
+          const alts = closePool.slice(1);
+          return weightedPickByWin(alts, p.variety + 0.3);
+        }
       }
       return best;
     }
@@ -1570,6 +1578,420 @@
       } finally {
         this._cleanup.releaseAbortController(controller);
         if (this._activeController === controller) this._activeController = null;
+      }
+    }
+  }
+
+  // =========================================================================
+  // 9b. AutoMoveController — Improved drag + click fallback (v2.8.4)
+  // =========================================================================
+  class AutoMoveController {
+    constructor(boardDetector, chessCore, settingsManager, cleanupManager, errorHandler, callbacks = {}) {
+      this._board = boardDetector;
+      this._core = chessCore;
+      this._settings = settingsManager;
+      this._cleanup = cleanupManager;
+      this._errors = errorHandler;
+      this._onAutoDisabled = typeof callbacks.onAutoDisabled === 'function' ? callbacks.onAutoDisabled : null;
+      this._enabled = false;
+      this._busy = false;
+      this._activeToken = 0;
+      this._lastFen = null;
+      this._lastAt = 0;
+      this._lastMoveUci = null;
+      this._failCount = 0;
+    }
+
+    isEnabled() { return this._enabled; }
+
+    setEnabled(v) {
+      const next = Boolean(v);
+      this._enabled = next;
+      if (!next) {
+        this._activeToken++;
+        this.reset();
+      }
+    }
+
+    cancelPending() {
+      this._activeToken++;
+    }
+
+    reset() {
+      this._busy = false;
+      this._lastFen = null;
+      this._lastAt = 0;
+      this._lastMoveUci = null;
+      this._failCount = 0;
+    }
+
+    _sleep(ms) {
+      if (ms <= 0) return Promise.resolve();
+      return new Promise((resolve) => {
+        if (this._cleanup.stopped) return resolve();
+        this._cleanup.setTimeout(() => resolve(), ms);
+      });
+    }
+
+    _isStale(token, expectedPlacement) {
+      if (!this._enabled || this._cleanup.stopped || token !== this._activeToken) return true;
+      if (expectedPlacement) {
+        const rd = this._board.readPieces();
+        if (!rd.ok) return true;
+        if (this._board.mapToPlacement(rd.map) !== expectedPlacement) return true;
+      }
+      return false;
+    }
+
+    _dispatch(target, type, props) {
+      if (!target || typeof target.dispatchEvent !== 'function') return;
+      try {
+        const base = { bubbles: true, cancelable: true, composed: true, view: window, ...props };
+        if (type.startsWith('pointer') && typeof PointerEvent === 'function') {
+          target.dispatchEvent(new PointerEvent(type, {
+            pointerId: 1, pointerType: 'mouse', isPrimary: true, ...base
+          }));
+        } else {
+          target.dispatchEvent(new MouseEvent(type, base));
+        }
+      } catch (_) {}
+    }
+
+    // ---------- Coordinate helpers ----------
+    _getSquareCoords(sq) {
+      const rect = this._board.getBoardRect();
+      if (!rect || !sq || sq.length < 2) return null;
+      const flip = this._board.isFlipped();
+      const file = sq.charCodeAt(0) - 97;
+      const rank = sq.charCodeAt(1) - 49;
+      if (file < 0 || file > 7 || rank < 0 || rank > 7) return null;
+      const df = flip ? 7 - file : file;
+      const dr = flip ? 7 - rank : rank;
+      const cellX = rect.width / 8;
+      const cellY = rect.height / 8;
+      return {
+        x: rect.left + (df + 0.5) * cellX,
+        y: rect.top + (7 - dr + 0.5) * cellY,
+        cell: cellX
+      };
+    }
+
+    _elementAtPoint(x, y) {
+      const panel = document.getElementById('cv-panel');
+      const prevPE = panel ? panel.style.pointerEvents : '';
+      if (panel) panel.style.pointerEvents = 'none';
+      try {
+        return document.elementFromPoint(x, y);
+      } catch (_) {
+        return null;
+      } finally {
+        if (panel) panel.style.pointerEvents = prevPE;
+      }
+    }
+
+    _sqToIndex(sq) {
+      const file = sq.charCodeAt(0) - 97;
+      const rank = sq.charCodeAt(1) - 49;
+      if (file < 0 || file > 7 || rank < 0 || rank > 7) return -1;
+      return rank * 8 + file;
+    }
+
+    _getPieceAt(sq) {
+      const idx = this._sqToIndex(sq);
+      if (idx < 0) return null;
+      const { map } = this._board.readPieces();
+      return (map && map[idx]) ? map[idx] : null;
+    }
+
+    _findPieceElement(sq) {
+      const coords = this._getSquareCoords(sq);
+      if (!coords) {
+        this._errors.capture('AUTO_MOVE_NO_COORDS', `Cannot compute coords for ${sq}`);
+        return null;
+      }
+
+      const el = this._elementAtPoint(coords.x, coords.y);
+      if (el) {
+        if (el.classList && el.classList.contains('piece')) return el;
+        const inner = el.querySelector && el.querySelector('.piece');
+        if (inner) return inner;
+        return el;
+      }
+
+      const board = this._board.getBoard();
+      if (board) {
+        const file = sq.charCodeAt(0) - 97;
+        const rank = sq.charCodeAt(1) - 49;
+        const cls = `square-${file + 1}${rank + 1}`;
+        const pieces = board.querySelectorAll('.piece');
+        for (let i = 0; i < pieces.length; i++) {
+          const p = pieces[i];
+          const c = typeof p.className === 'string' ? p.className : '';
+          if (c.includes(cls) && !(p.style && p.style.display === 'none')) return p;
+        }
+      }
+
+      this._errors.capture('AUTO_MOVE_NO_PIECE', `Cannot find piece at ${sq}`, {
+        coords,
+        boardRect: this._board.getBoardRect(),
+        flip: this._board.isFlipped()
+      });
+      return null;
+    }
+
+    _findTargetElement(sq) {
+      const coords = this._getSquareCoords(sq);
+      if (!coords) return null;
+      return this._elementAtPoint(coords.x, coords.y) || this._board.getBoard();
+    }
+
+    // Verify move actually landed: source square is now empty AND destination holds the moved piece (or promotion)
+    _didMoveSucceed(fromSq, toSq, expectedPiece, promotionChar) {
+      const fromIdx = this._sqToIndex(fromSq);
+      const toIdx = this._sqToIndex(toSq);
+      if (fromIdx < 0 || toIdx < 0) return false;
+      const { map } = this._board.readPieces();
+      if (!map) return false;
+      if (map[fromIdx]) return false;
+      const landed = map[toIdx];
+      if (!landed) return false;
+      if (promotionChar) {
+        const isWhite = expectedPiece === expectedPiece.toUpperCase();
+        const want = isWhite ? promotionChar.toUpperCase() : promotionChar.toLowerCase();
+        return landed === want || landed === expectedPiece;
+      }
+      return landed === expectedPiece;
+    }
+
+    // ---------- Pre-move delay scaled to remaining clock ----------
+    _computePreMoveDelay(clockSeconds) {
+      if (clockSeconds !== null && Number.isFinite(clockSeconds)) {
+        if (clockSeconds <= 15) return 50 + Math.random() * 80;
+        if (clockSeconds <= 35) return 90 + Math.random() * 120;
+        if (clockSeconds <= 90) return 140 + Math.random() * 180;
+      }
+      // Short beat after arrows appear (think-time pacing already handled by AnalysisManager)
+      return 180 + Math.random() * 220;
+    }
+
+    // ---------- Drag execution ----------
+    async _dragMove(fromSq, toSq, token, expectedPlacement, clockSeconds) {
+      const pieceEl = this._findPieceElement(fromSq);
+      const targetEl = this._findTargetElement(toSq);
+      if (!pieceEl || !targetEl) {
+        this._errors.capture('AUTO_MOVE_NO_EL', `No element for ${fromSq}->${toSq}`);
+        return false;
+      }
+
+      const fromCoords = this._getSquareCoords(fromSq);
+      const toCoords = this._getSquareCoords(toSq);
+      if (!fromCoords || !toCoords) return false;
+
+      const jitter = Math.min(fromCoords.cell * 0.14, 7);
+      const fx = fromCoords.x + (Math.random() - 0.5) * jitter * 2;
+      const fy = fromCoords.y + (Math.random() - 0.5) * jitter * 2;
+      const tx = toCoords.x + (Math.random() - 0.5) * jitter * 2;
+      const ty = toCoords.y + (Math.random() - 0.5) * jitter * 2;
+
+      const fast = clockSeconds !== null && clockSeconds <= 35;
+
+      // Hover approach
+      await this._sleep(fast ? 15 + Math.random() * 20 : 28 + Math.random() * 48);
+      if (this._isStale(token, expectedPlacement)) return false;
+      this._dispatch(pieceEl, 'pointerover',  { clientX: fx, clientY: fy, buttons: 0 });
+      this._dispatch(pieceEl, 'pointerenter', { clientX: fx, clientY: fy, buttons: 0 });
+      this._dispatch(pieceEl, 'mouseover',    { clientX: fx, clientY: fy, buttons: 0 });
+      this._dispatch(pieceEl, 'mouseenter',   { clientX: fx, clientY: fy, buttons: 0 });
+      this._dispatch(pieceEl, 'pointermove',  { clientX: fx + (Math.random() - 0.5) * 2, clientY: fy + (Math.random() - 0.5) * 2, buttons: 0 });
+      await this._sleep(fast ? 10 + Math.random() * 14 : 16 + Math.random() * 26);
+      if (this._isStale(token, expectedPlacement)) return false;
+
+      // Press down
+      this._dispatch(pieceEl, 'pointerdown', { clientX: fx, clientY: fy, button: 0, buttons: 1, which: 1 });
+      this._dispatch(pieceEl, 'mousedown',   { clientX: fx, clientY: fy, button: 0, buttons: 1, which: 1 });
+      await this._sleep(fast ? 16 + Math.random() * 20 : 24 + Math.random() * 34);
+
+      // Drag path: smooth cubic ease-out + subtle micro-jitter + optional overshoot
+      const steps = fast ? (3 + Math.floor(Math.random() * 2)) : (5 + Math.floor(Math.random() * 4));
+      const overshoot = !fast && Math.random() < 0.2 ? (Math.random() * 4 - 2) : 0;
+      for (let i = 1; i <= steps; i++) {
+        if (!this._enabled || this._cleanup.stopped || token !== this._activeToken) break;
+        const t = i / steps;
+        const e = 1 - Math.pow(1 - t, 3);
+        const x = fx + (tx - fx) * e + (Math.random() - 0.5) * 2.4 + (i === steps ? overshoot : 0);
+        const y = fy + (ty - fy) * e + (Math.random() - 0.5) * 2.4;
+        const mp = { clientX: x, clientY: y, buttons: 1, which: 1 };
+        this._dispatch(document, 'pointermove', mp);
+        this._dispatch(window,   'pointermove', mp);
+        this._dispatch(document, 'mousemove',   mp);
+        this._dispatch(window,   'mousemove',   mp);
+        await this._sleep(fast ? 4 + Math.random() * 6 : 6 + Math.random() * 9);
+      }
+
+      await this._sleep(fast ? 12 + Math.random() * 18 : 22 + Math.random() * 30);
+
+      // Release on target element + document + window
+      const releaseEl = this._findTargetElement(toSq) || targetEl;
+      const fp = { clientX: tx, clientY: ty, buttons: 0, button: 0, which: 1 };
+      this._dispatch(releaseEl, 'pointerup', fp);
+      this._dispatch(document,  'pointerup', fp);
+      this._dispatch(window,    'pointerup', fp);
+      this._dispatch(releaseEl, 'mouseup',   fp);
+      this._dispatch(document,  'mouseup',   fp);
+      this._dispatch(window,    'mouseup',   fp);
+      this._dispatch(releaseEl, 'click', { clientX: tx, clientY: ty, button: 0 });
+      await this._sleep(fast ? 20 + Math.random() * 20 : 28 + Math.random() * 32);
+
+      return true;
+    }
+
+    // ---------- Click-to-move fallback ----------
+    async _clickMove(fromSq, toSq, token, expectedPlacement, clockSeconds) {
+      const fromEl = this._findPieceElement(fromSq);
+      const toEl = this._findTargetElement(toSq);
+      if (!fromEl || !toEl) return false;
+
+      const fromCoords = this._getSquareCoords(fromSq);
+      const toCoords = this._getSquareCoords(toSq);
+      if (!fromCoords || !toCoords) return false;
+
+      const fast = clockSeconds !== null && clockSeconds <= 35;
+
+      const clickOn = async (el, x, y) => {
+        const p = { clientX: x, clientY: y, button: 0 };
+        this._dispatch(el, 'pointerdown', { ...p, buttons: 1, which: 1 });
+        this._dispatch(el, 'mousedown',   { ...p, buttons: 1, which: 1 });
+        await this._sleep(fast ? 18 + Math.random() * 22 : 28 + Math.random() * 42);
+        this._dispatch(el, 'pointerup', { ...p, buttons: 0, which: 1 });
+        this._dispatch(el, 'mouseup',   { ...p, buttons: 0, which: 1 });
+        this._dispatch(el, 'click', p);
+      };
+
+      if (this._isStale(token, expectedPlacement)) return false;
+      await clickOn(fromEl, fromCoords.x, fromCoords.y);
+      await this._sleep(fast ? 75 + Math.random() * 90 : 140 + Math.random() * 190);
+      await clickOn(toEl, toCoords.x, toCoords.y);
+      await this._sleep(fast ? 35 : 55 + Math.random() * 45);
+      return true;
+    }
+
+    // ---------- Promotion selector with short poll ----------
+    async _selectPromotion(piece) {
+      const pLower = (piece || 'q').toLowerCase();
+      const map = { q: 'queen', r: 'rook', b: 'bishop', n: 'knight' };
+      const name = map[pLower] || 'queen';
+      const selectors = [
+        `[data-piece="${pLower}"]`,
+        `[class*="promotion"] [class*="${name}"]`,
+        `.promotion-${name}`,
+        `[class*="promotion"] .piece.${pLower}`,
+        `[class*="promotion"] .${pLower}`
+      ];
+      for (let attempt = 0; attempt < 6; attempt++) {
+        for (const sel of selectors) {
+          const el = document.querySelector(sel);
+          if (el) {
+            const r = el.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) {
+              const x = r.left + r.width / 2;
+              const y = r.top + r.height / 2;
+              this._dispatch(el, 'pointerdown', { clientX: x, clientY: y, button: 0, buttons: 1, which: 1 });
+              this._dispatch(el, 'mousedown',   { clientX: x, clientY: y, button: 0, buttons: 1, which: 1 });
+              await this._sleep(28 + Math.random() * 36);
+              this._dispatch(el, 'pointerup', { clientX: x, clientY: y, button: 0, buttons: 0, which: 1 });
+              this._dispatch(el, 'mouseup',   { clientX: x, clientY: y, button: 0, buttons: 0, which: 1 });
+              this._dispatch(el, 'click',     { clientX: x, clientY: y, button: 0 });
+              return true;
+            }
+          }
+        }
+        await this._sleep(90);
+      }
+      return false;
+    }
+
+    // ---------- Public execute ----------
+    async execute(uciMove, fen, clockSeconds = null) {
+      if (!this._enabled || this._busy || this._cleanup.stopped) return false;
+      if (!uciMove || !/^[a-h][1-8][a-h][1-8][qrbn]?$/i.test(uciMove)) return false;
+      if (fen && fen === this._lastFen && Date.now() - this._lastAt < 2500) return false;
+
+      const uci = uciMove.toLowerCase();
+      const from = uci.slice(0, 2);
+      const to = uci.slice(2, 4);
+      const promo = uci.length > 4 ? uci[4] : null;
+      const expectedPlacement = fen ? fen.split(' ')[0] : null;
+
+      // Verify piece exists and belongs to the side to move
+      const movingPiece = this._getPieceAt(from);
+      if (!movingPiece) return false;
+      const myColor = this._board.isFlipped() ? 'b' : 'w';
+      const pieceColor = movingPiece === movingPiece.toUpperCase() ? 'w' : 'b';
+      if (pieceColor !== myColor) return false;
+
+      this._busy = true;
+      const token = ++this._activeToken;
+      this._lastFen = fen;
+      this._lastAt = Date.now();
+      this._lastMoveUci = uci;
+
+      try {
+        await this._sleep(this._computePreMoveDelay(clockSeconds));
+        if (this._isStale(token, expectedPlacement)) return false;
+
+        // Strategy 1: full drag
+        await this._dragMove(from, to, token, expectedPlacement, clockSeconds);
+        await this._sleep(120);
+
+        if (promo && !this._getPieceAt(from)) {
+          await this._selectPromotion(promo);
+          await this._sleep(90);
+        }
+
+        if (this._didMoveSucceed(from, to, movingPiece, promo)) {
+          this._failCount = 0;
+          return true;
+        }
+
+        // If board changed because user moved manually or game ended, do not retry
+        if (this._isStale(token, expectedPlacement)) return false;
+
+        // Strategy 2: click-to-move fallback
+        await this._sleep(60 + Math.random() * 80);
+        await this._clickMove(from, to, token, expectedPlacement, clockSeconds);
+        await this._sleep(120);
+
+        if (promo && !this._getPieceAt(from)) {
+          await this._selectPromotion(promo);
+          await this._sleep(120);
+        }
+
+        if (this._didMoveSucceed(from, to, movingPiece, promo)) {
+          this._failCount = 0;
+          return true;
+        }
+
+        // Both failed — log detailed info
+        this._failCount++;
+        this._errors.capture('AUTO_MOVE_FAILED', `Drag + click both failed for ${uci}`, {
+          fen,
+          failCount: this._failCount,
+          fromCoords: this._getSquareCoords(from),
+          toCoords: this._getSquareCoords(to),
+          boardRect: this._board.getBoardRect(),
+          flipped: this._board.isFlipped()
+        });
+        if (this._failCount >= 10) {
+          this._enabled = false;
+          this._errors.capture('AUTO_MOVE_DISABLED', 'Too many consecutive failures (10)');
+          if (this._onAutoDisabled) this._onAutoDisabled();
+        }
+        return false;
+      } catch (e) {
+        this._errors.capture('AUTO_MOVE_EXEC', e, { uciMove: uci });
+        return false;
+      } finally {
+        this._cleanup.setTimeout(() => { this._busy = false; }, 250);
       }
     }
   }
@@ -1756,7 +2178,10 @@
         + '<input id="cv-c2" type="color" value="#fbbf24" style="width:26px;height:22px;border:1px solid rgba(255,255,255,.18);border-radius:5px;background:transparent;cursor:pointer;padding:1px;">'
         + '<input id="cv-c3" type="color" value="#f87171" style="width:26px;height:22px;border:1px solid rgba(255,255,255,.18);border-radius:5px;background:transparent;cursor:pointer;padding:1px;">'
         + '</div>'
+        + '<div style="display:flex;gap:5px;align-items:center;">'
         + '<button id="cv-human-btn" class="cv-btn" type="button" style="cursor:pointer;border:none;border-radius:999px;padding:4px 9px;font:700 9.5px system-ui;">Human: ON</button>'
+        + '<button id="cv-automove-btn" class="cv-btn" type="button" style="cursor:pointer;border:none;border-radius:999px;padding:4px 9px;font:700 9.5px system-ui;">Auto: OFF</button>'
+        + '</div>'
         + '</div></div>'
         + '</div>'
 
@@ -1791,6 +2216,13 @@
       add(this._popup.querySelector('#cv-human-btn'), 'click', () => {
         this._settings.update({ humanTiming: !this._settings.get().humanTiming });
         this.updateHumanButton();
+      });
+
+      add(this._popup.querySelector('#cv-automove-btn'), 'click', () => {
+        const next = !this._settings.get().autoMove;
+        this._settings.update({ autoMove: next });
+        this.updateAutoMoveButton();
+        if (this._cb.onAutoMoveToggle) this._cb.onAutoMoveToggle(next);
       });
 
       add(this._popup.querySelector('#cv-opacity'), 'input', (e) => {
@@ -2068,6 +2500,16 @@
       if (!btn) return;
       const on = this._settings.get().humanTiming;
       btn.textContent = on ? 'Human: ON' : 'Human: OFF';
+      btn.style.background = on ? 'rgba(74,222,128,.16)' : 'rgba(255,255,255,.08)';
+      btn.style.color = on ? '#4ade80' : '#94a3b8';
+      btn.style.border = on ? '1px solid rgba(74,222,128,.38)' : '1px solid rgba(255,255,255,.15)';
+    }
+
+    updateAutoMoveButton() {
+      const btn = this._popup.querySelector('#cv-automove-btn');
+      if (!btn) return;
+      const on = this._settings.get().autoMove;
+      btn.textContent = on ? 'Auto: ON' : 'Auto: OFF';
       btn.style.background = on ? 'rgba(74,222,128,.16)' : 'rgba(255,255,255,.08)';
       btn.style.color = on ? '#4ade80' : '#94a3b8';
       btn.style.border = on ? '1px solid rgba(74,222,128,.38)' : '1px solid rgba(255,255,255,.15)';
@@ -2415,6 +2857,7 @@
       this.updateLevelButtons();
       this.updateBadgeButtons();
       this.updateHumanButton();
+      this.updateAutoMoveButton();
       this.updateEngineInfo();
       this.updateTopMovesList();
       if (this._cb.onRefreshStats) this._cb.onRefreshStats();
@@ -2464,6 +2907,13 @@
   const humanCheck = new HumanCheckAnalyzer();
   const engineManager = new EngineManager();
   const analysisManager = new AnalysisManager(chessCore, engineManager, settings, cleanup, errors);
+  const autoMove = new AutoMoveController(boardDetector, chessCore, settings, cleanup, errors, {
+    onAutoDisabled: () => {
+      settings.update({ autoMove: false });
+      ui.updateAutoMoveButton();
+      ui.setStatus('Auto Move off (gagal 10×)');
+    }
+  });
 
   let paused = false;
   let loadingChessJs = false;
@@ -2491,6 +2941,7 @@
       boardDetector.resetClockTracking();
       humanCheck.reset();
       analysisManager.resetCache();
+      autoMove.reset();
       seenPlacement = null;
       lastAnalyzedPlacement = null;
       stableCount = 0;
@@ -2507,6 +2958,7 @@
       ui.updatePauseButton(paused);
       if (paused) {
         analysisManager.cancelActive();
+        autoMove.cancelPending();
         ui.clearArrows();
         ui.setStatus('Paused');
       } else {
@@ -2521,10 +2973,19 @@
       lastAnalyzedPlacement = null;
       stableCount = STABLE_FRAMES;
       processBoard(true);
+    },
+    onAutoMoveToggle: (on) => {
+      autoMove.setEnabled(on);
+      if (on) {
+        lastAnalyzedPlacement = null;
+        stableCount = STABLE_FRAMES;
+        processBoard(true);
+      }
     }
   });
 
   cleanup.onDispose(() => {
+    autoMove.setEnabled(false);
     analysisManager.cancelActive();
     ui.dispose();
   });
@@ -2541,6 +3002,7 @@
 
     const gameRes = boardDetector.detectGameResult();
     if (gameRes && gameRes.over) {
+      autoMove.cancelPending();
       analysisManager.cancelActive();
       ui.clearArrows();
       if (gameRes.outcome) {
@@ -2569,6 +3031,7 @@
     else {
       seenPlacement = placement;
       stableCount = 0;
+      autoMove.cancelPending();
       analysisManager.cancelActive();
     }
 
@@ -2637,6 +3100,7 @@
 
     if (sync.turn !== myColor) {
       lastAnalyzedPlacement = placement;
+      autoMove.cancelPending();
       analysisManager.cancelActive();
       ui.clearArrows();
       ui.setStatus('Menunggu lawan…');
@@ -2675,6 +3139,10 @@
     ui.setMoves(result.moves, true);
     const clkStr = myClockSec !== null ? ` • ${Math.floor(myClockSec / 60)}:${String(Math.floor(myClockSec % 60)).padStart(2, '0')}` : '';
     ui.setStatus((sync.status && sync.status.inCheck ? 'Giliranmu (Skak!)' : 'Giliranmu') + clkStr);
+
+    if (autoMove.isEnabled() && result.moves && result.moves[0] && result.moves[0].move) {
+      autoMove.execute(result.moves[0].move, sync.fen, myClockSec);
+    }
   }
 
   function scheduleDebouncedCheck() {
@@ -2732,6 +3200,8 @@
   ui.updateLevelButtons();
   ui.updateBadgeButtons();
   ui.updateHumanButton();
+  ui.updateAutoMoveButton();
+  if (settings.get().autoMove) autoMove.setEnabled(true);
   ui.updatePersona(analysisManager.getPersona());
   ui.updateHumanCheck(humanCheck.getSummary());
   ui.updateEngineInfo();
@@ -2764,6 +3234,7 @@
       HumanCheckAnalyzer,
       EngineManager,
       AnalysisManager,
+      AutoMoveController,
       OverlayUI,
       computeThinkTime
     }
