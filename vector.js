@@ -1262,8 +1262,8 @@
       }
 
       const fastMode = Boolean(options && options.fastMode);
-      const cdbTimeout = fastMode ? 1800 : 3200;
-      const sfTimeout = fastMode ? 2600 : 4800;
+      const cdbTimeout = fastMode ? 1300 : 1800;
+      const sfTimeout = fastMode ? 1800 : 2600;
 
       const controllers = [];
       const abortAll = () => { for (const c of controllers) { try { c.abort(); } catch (_) {} } };
@@ -1288,19 +1288,24 @@
           // Bullet / <=65s: pure speed race — first valid response wins immediately
           result = await Promise.any([pCdb, pSf]);
         } else {
-          // Standard / rapid: prefer multi-move ChessDB response for richer candidate variety
-          const multiPromise = Promise.any([
-            pCdb.then(r => (r.moves.length >= 2 ? r : Promise.reject(new EngineError('SINGLE', 'single')))),
-            pSf.then(r => (r.moves.length >= 2 ? r : Promise.reject(new EngineError('SINGLE', 'single'))))
-          ]);
-          const cdbRes = await Promise.race([
-            multiPromise.catch(() => null),
-            pCdb.catch(() => null)
-          ]);
-          result = (cdbRes && cdbRes.moves && cdbRes.moves.length >= 2) ? cdbRes : null;
-          if (!result) {
-            const singleSf = await pSf.catch(() => null);
-            result = (cdbRes && cdbRes.moves && cdbRes.moves.length) ? cdbRes : singleSf;
+          // Standard / rapid: first valid response wins, with tiny 260ms grace for multi-move ChessDB
+          const first = await Promise.any([pCdb, pSf]);
+          if (first && first.moves && first.moves.length >= 2) {
+            result = first;
+          } else {
+            const grace = new Promise(resolve => window.setTimeout(() => resolve(null), 260));
+            const multi = await Promise.race([
+              Promise.allSettled([pCdb, pSf]).then(rs => {
+                for (const r of rs) {
+                  if (r.status === 'fulfilled' && r.value && r.value.moves && r.value.moves.length >= 2) {
+                    return r.value;
+                  }
+                }
+                return null;
+              }),
+              grace
+            ]);
+            result = multi || first;
           }
         }
         if (!result || !result.moves || !result.moves.length) {
@@ -1472,7 +1477,7 @@
     _scheduleRetry(fen) {
       this._retryCount++;
       this._retryFen = fen;
-      const delay = Math.min(5000, 400 * Math.pow(2, Math.min(4, this._retryCount - 1))) + Math.random() * 250;
+      const delay = Math.min(1200, 220 * Math.pow(1.45, Math.min(4, this._retryCount - 1))) + Math.random() * 120;
       this._nextRetryAt = Date.now() + delay;
       return delay;
     }
@@ -1875,44 +1880,118 @@
       return true;
     }
 
-    // ---------- Promotion selector with short poll ----------
-    async _selectPromotion(piece) {
+    // ---------- Promotion helpers ----------
+    _getPromotionWindow() {
+      const win = document.querySelector(
+        '.promotion-window, [class*="promotion-window"], [class*="promotion-menu"], [data-cy*="promotion"]'
+      );
+      if (!win) return null;
+      const r = win.getBoundingClientRect();
+      return (r.width > 0 && r.height > 0) ? win : null;
+    }
+
+    hasPromotionDialog() {
+      if (this._getPromotionWindow()) return true;
+      const piece = document.querySelector('.promotion-piece');
+      if (!piece) return false;
+      const r = piece.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    }
+
+    _clickPromoElement(el) {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return false;
+      const x = r.left + r.width / 2;
+      const y = r.top + r.height / 2;
+      this._dispatch(el, 'pointerover',  { clientX: x, clientY: y, buttons: 0 });
+      this._dispatch(el, 'mouseover',    { clientX: x, clientY: y, buttons: 0 });
+      this._dispatch(el, 'pointerdown',  { clientX: x, clientY: y, button: 0, buttons: 1, which: 1 });
+      this._dispatch(el, 'mousedown',    { clientX: x, clientY: y, button: 0, buttons: 1, which: 1 });
+      this._dispatch(el, 'pointerup',    { clientX: x, clientY: y, button: 0, buttons: 0, which: 1 });
+      this._dispatch(el, 'mouseup',      { clientX: x, clientY: y, button: 0, buttons: 0, which: 1 });
+      this._dispatch(el, 'click',        { clientX: x, clientY: y, button: 0 });
+      try { if (typeof el.click === 'function') el.click(); } catch (_) {}
+      return true;
+    }
+
+    async _selectPromotion(piece, color = null) {
       const pLower = (piece || 'q').toLowerCase();
+      const myColor = color || (this._board.isFlipped() ? 'b' : 'w');
+      const cp = `${myColor}${pLower}`; // e.g. "wq", "bn"
       const map = { q: 'queen', r: 'rook', b: 'bishop', n: 'knight' };
+      const orderIdx = { q: 0, n: 1, r: 2, b: 3 };
       const name = map[pLower] || 'queen';
+
       const selectors = [
+        `.promotion-piece.${cp}`,
+        `.promotion-window .${cp}`,
+        `[class*="promotion"] .${cp}`,
+        `[data-piece="${cp}"]`,
         `[data-piece="${pLower}"]`,
+        `.promotion-window img[src*="/${cp}"]`,
+        `[class*="promotion"] img[src*="${cp}"]`,
         `[class*="promotion"] [class*="${name}"]`,
         `.promotion-${name}`,
         `[class*="promotion"] .piece.${pLower}`,
         `[class*="promotion"] .${pLower}`
       ];
-      for (let attempt = 0; attempt < 6; attempt++) {
+
+      for (let attempt = 0; attempt < 12; attempt++) {
+        const root = this._getPromotionWindow() || document;
+        let clicked = false;
+
         for (const sel of selectors) {
-          const el = document.querySelector(sel);
+          const el = root.querySelector(sel) || (root !== document ? document.querySelector(sel) : null);
           if (el) {
-            const r = el.getBoundingClientRect();
-            if (r.width > 0 && r.height > 0) {
-              const x = r.left + r.width / 2;
-              const y = r.top + r.height / 2;
-              this._dispatch(el, 'pointerdown', { clientX: x, clientY: y, button: 0, buttons: 1, which: 1 });
-              this._dispatch(el, 'mousedown',   { clientX: x, clientY: y, button: 0, buttons: 1, which: 1 });
-              await this._sleep(28 + Math.random() * 36);
-              this._dispatch(el, 'pointerup', { clientX: x, clientY: y, button: 0, buttons: 0, which: 1 });
-              this._dispatch(el, 'mouseup',   { clientX: x, clientY: y, button: 0, buttons: 0, which: 1 });
-              this._dispatch(el, 'click',     { clientX: x, clientY: y, button: 0 });
-              return true;
+            const parentBtn = el.closest && el.closest('.promotion-piece, button, [role="button"]');
+            if (this._clickPromoElement(el)) {
+              if (parentBtn && parentBtn !== el) this._clickPromoElement(parentBtn);
+              clicked = true;
+              break;
             }
           }
         }
-        await this._sleep(90);
+
+        // Fallback: pick by index inside .promotion-window (Chess.com order: Q, N, R, B)
+        if (!clicked && root !== document) {
+          const items = Array.from(root.querySelectorAll('.promotion-piece, [class*="piece"], button, img'))
+            .filter(el => {
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            });
+          const idx = orderIdx[pLower] !== undefined ? orderIdx[pLower] : 0;
+          if (items[idx]) {
+            clicked = this._clickPromoElement(items[idx]);
+          }
+        }
+
+        if (clicked) {
+          await this._sleep(90);
+          if (!this.hasPromotionDialog()) return true;
+        } else {
+          await this._sleep(80);
+        }
       }
-      return false;
+      return !this.hasPromotionDialog();
     }
 
     // ---------- Public execute ----------
     async execute(uciMove, fen, clockSeconds = null) {
       if (!this._enabled || this._busy || this._cleanup.stopped) return false;
+      const myColor = this._board.isFlipped() ? 'b' : 'w';
+
+      // If a promotion popup is already open and stuck, resolve it immediately
+      if (this.hasPromotionDialog()) {
+        const fallbackPromo = (uciMove && uciMove.length > 4) ? uciMove[4] : (this._lastMoveUci && this._lastMoveUci.length > 4 ? this._lastMoveUci[4] : 'q');
+        this._busy = true;
+        try {
+          return await this._selectPromotion(fallbackPromo, myColor);
+        } finally {
+          this._cleanup.setTimeout(() => { this._busy = false; }, 180);
+        }
+      }
+
       if (!uciMove || !/^[a-h][1-8][a-h][1-8][qrbn]?$/i.test(uciMove)) return false;
       if (fen && fen === this._lastFen && Date.now() - this._lastAt < 2500) return false;
 
@@ -1925,7 +2004,6 @@
       // Verify piece exists and belongs to the side to move
       const movingPiece = this._getPieceAt(from);
       if (!movingPiece) return false;
-      const myColor = this._board.isFlipped() ? 'b' : 'w';
       const pieceColor = movingPiece === movingPiece.toUpperCase() ? 'w' : 'b';
       if (pieceColor !== myColor) return false;
 
@@ -1941,11 +2019,11 @@
 
         // Strategy 1: full drag
         await this._dragMove(from, to, token, expectedPlacement, clockSeconds);
-        await this._sleep(120);
+        await this._sleep(140);
 
-        if (promo && !this._getPieceAt(from)) {
-          await this._selectPromotion(promo);
-          await this._sleep(90);
+        if (this.hasPromotionDialog() || (promo && !this._getPieceAt(from))) {
+          await this._selectPromotion(promo || 'q', myColor);
+          await this._sleep(100);
         }
 
         if (this._didMoveSucceed(from, to, movingPiece, promo)) {
@@ -1959,10 +2037,10 @@
         // Strategy 2: click-to-move fallback
         await this._sleep(60 + Math.random() * 80);
         await this._clickMove(from, to, token, expectedPlacement, clockSeconds);
-        await this._sleep(120);
+        await this._sleep(140);
 
-        if (promo && !this._getPieceAt(from)) {
-          await this._selectPromotion(promo);
+        if (this.hasPromotionDialog() || (promo && !this._getPieceAt(from))) {
+          await this._selectPromotion(promo || 'q', myColor);
           await this._sleep(120);
         }
 
@@ -3018,6 +3096,11 @@
       return;
     }
 
+    if (autoMove.isEnabled() && autoMove.hasPromotionDialog()) {
+      autoMove.execute(null, fenManager.getCurrentFen(), liveClockSec);
+      return;
+    }
+
     const rd = boardDetector.readPieces();
     if (!rd.ok) {
       ui.setStatus(rd.reason === 'BOARD_NOT_FOUND' ? 'Papan tidak terdeteksi' : 'Menunggu papan…');
@@ -3122,11 +3205,17 @@
     ui.updateEngineInfo();
 
     if (!result.ok) {
-      const retrySec = result.retryMs ? ` (${(result.retryMs / 1000).toFixed(1)}s)` : '';
+      const retryMs = Math.max(150, result.retryMs || 250);
+      const retrySec = ` (${(retryMs / 1000).toFixed(1)}s)`;
       if (result.reason === 'OFFLINE') ui.setStatus('Tidak ada koneksi internet');
       else if (result.reason === 'NO_LEGAL_MOVES') ui.setStatus('Respons engine ilegal');
       else ui.setStatus(`Retry${retrySec}`);
       lastAnalyzedPlacement = null;
+      if (result.reason !== 'OFFLINE' && !cleanup.stopped && !paused) {
+        cleanup.setTimeout(() => {
+          if (!cleanup.stopped && !paused) processBoard(false);
+        }, retryMs + 15);
+      }
       return;
     }
 
