@@ -1159,11 +1159,28 @@
   // 8. EngineManager — Online API Race (ChessDB + StockfishOnline)
   // =========================================================================
   class EngineError extends Error {
-    constructor(code, message) {
+    constructor(code, message, meta = {}) {
       super(message);
       this.name = 'EngineError';
       this.code = code;
+      this.status = meta.status || null;
+      this.retryAfterMs = meta.retryAfterMs || 0;
     }
+  }
+
+  function parseRetryAfterMs(res) {
+    try {
+      const h = res && res.headers ? res.headers.get('Retry-After') : null;
+      if (!h) return 0;
+      const secs = Number(h);
+      if (Number.isFinite(secs) && secs > 0) return Math.max(3000, Math.min(60000, Math.round(secs * 1000)));
+      const dateMs = Date.parse(h);
+      if (Number.isFinite(dateMs)) {
+        const diff = dateMs - Date.now();
+        if (diff > 0) return Math.max(3000, Math.min(60000, diff));
+      }
+    } catch (_) {}
+    return 0;
   }
 
   function fetchWithTimeout(url, timeoutMs, externalSignal, options = {}) {
@@ -1197,7 +1214,12 @@
         if (e && e.name === 'AbortError') throw new EngineError('TIMEOUT', 'ChessDB timeout');
         throw new EngineError('NETWORK', e.message || 'Network error');
       }
-      if (!res.ok) throw new EngineError('HTTP_ERROR', `ChessDB HTTP ${res.status}`);
+      if (!res.ok) {
+        if (res.status === 429) {
+          throw new EngineError('RATE_LIMIT', 'ChessDB HTTP 429', { status: 429, retryAfterMs: parseRetryAfterMs(res) });
+        }
+        throw new EngineError('HTTP_ERROR', `ChessDB HTTP ${res.status}`, { status: res.status });
+      }
       let json;
       try { json = await res.json(); } catch (_) { throw new EngineError('INVALID_RESPONSE', 'ChessDB invalid JSON'); }
       if (!json || !Array.isArray(json.moves) || !json.moves.length) throw new EngineError('EMPTY_RESPONSE', 'ChessDB empty moves');
@@ -1220,7 +1242,12 @@
         if (e && e.name === 'AbortError') throw new EngineError('TIMEOUT', 'StockfishOnline timeout');
         throw new EngineError('NETWORK', e.message || 'Network error');
       }
-      if (!res.ok) throw new EngineError('HTTP_ERROR', `StockfishOnline HTTP ${res.status}`);
+      if (!res.ok) {
+        if (res.status === 429) {
+          throw new EngineError('RATE_LIMIT', 'StockfishOnline HTTP 429', { status: 429, retryAfterMs: parseRetryAfterMs(res) });
+        }
+        throw new EngineError('HTTP_ERROR', `StockfishOnline HTTP ${res.status}`, { status: res.status });
+      }
       let json;
       try { json = await res.json(); } catch (_) { throw new EngineError('INVALID_RESPONSE', 'StockfishOnline invalid JSON'); }
       if (!json || typeof json.bestmove !== 'string') throw new EngineError('EMPTY_RESPONSE', 'StockfishOnline missing bestmove');
@@ -1239,22 +1266,210 @@
     }
   }
 
+  class LichessCloudEvalAdapter {
+    constructor(multiPv = 3) { this.name = 'LichessEval'; this.multiPv = multiPv; }
+    async query(fen, signal, timeoutMs = 1800) {
+      const url = 'https://lichess.org/api/cloud-eval?fen=' + encodeURIComponent(fen) + '&multiPv=' + this.multiPv;
+      let res;
+      try { res = await fetchWithTimeout(url, timeoutMs, signal); } catch (e) {
+        if (signal && signal.aborted) throw new DOMException('aborted', 'AbortError');
+        if (e && e.name === 'AbortError') throw new EngineError('TIMEOUT', 'LichessEval timeout');
+        throw new EngineError('NETWORK', e.message || 'Network error');
+      }
+      if (!res.ok) {
+        if (res.status === 429) {
+          throw new EngineError('RATE_LIMIT', 'LichessEval HTTP 429', { status: 429, retryAfterMs: parseRetryAfterMs(res) });
+        }
+        // 404 simply means position is not in Lichess cloud cache (no heavy cooldown)
+        if (res.status === 404) {
+          throw new EngineError('EMPTY_RESPONSE', 'LichessEval cache miss', { status: 404 });
+        }
+        throw new EngineError('HTTP_ERROR', `LichessEval HTTP ${res.status}`, { status: res.status });
+      }
+      let json;
+      try { json = await res.json(); } catch (_) { throw new EngineError('INVALID_RESPONSE', 'LichessEval invalid JSON'); }
+      if (!json || !Array.isArray(json.pvs) || !json.pvs.length) {
+        throw new EngineError('EMPTY_RESPONSE', 'LichessEval empty pvs');
+      }
+      const turn = fen.split(' ')[1];
+      const moves = [];
+      const seen = new Set();
+      for (const pv of json.pvs) {
+        if (!pv || typeof pv.moves !== 'string') continue;
+        const firstUci = pv.moves.trim().split(/\s+/)[0];
+        if (!isValidUciString(firstUci)) continue;
+        const uci = firstUci.toLowerCase();
+        if (seen.has(uci)) continue;
+        seen.add(uci);
+        let cp = 0;
+        if (pv.mate !== null && pv.mate !== undefined && Number.isFinite(Number(pv.mate))) {
+          const m = Number(pv.mate);
+          cp = m > 0 ? 10000 - Math.abs(m) * 10 : -10000 + Math.abs(m) * 10;
+        } else if (Number.isFinite(Number(pv.cp))) {
+          cp = Number(pv.cp);
+        }
+        // Lichess cloud-eval is from White's perspective -> convert to side-to-move
+        if (turn === 'b') cp = -cp;
+        moves.push({ move: uci, cp });
+      }
+      moves.sort((a, b) => b.cp - a.cp);
+      if (!moves.length) throw new EngineError('INVALID_RESPONSE', 'LichessEval moves failed validation');
+      return { source: this.name, depth: Number(json.depth) || 14, moves };
+    }
+  }
+
+  // Zero-latency local fallback using chess.js (only used when all online APIs are cooling down/failing)
+  class LocalFallbackEngine {
+    constructor() {
+      this.name = 'Local';
+      this._core = null;
+      this._val = { p: 100, n: 320, b: 330, r: 500, q: 900, k: 20000 };
+      this._pst = {
+        p: [0,0,0,0,0,0,0,0, 50,50,50,50,50,50,50,50, 10,10,20,30,30,20,10,10, 5,5,10,27,27,10,5,5, 0,0,0,22,22,0,0,0, 5,-5,-10,0,0,-10,-5,5, 5,10,10,-20,-20,10,10,5, 0,0,0,0,0,0,0,0],
+        n: [-50,-40,-30,-30,-30,-30,-40,-50, -40,-20,0,0,0,0,-20,-40, -30,0,10,15,15,10,0,-30, -30,5,15,20,20,15,5,-30, -30,0,15,20,20,15,0,-30, -30,5,10,15,15,10,5,-30, -40,-20,0,5,5,0,-20,-40, -50,-40,-30,-30,-30,-30,-40,-50],
+        b: [-20,-10,-10,-10,-10,-10,-10,-20, -10,0,0,0,0,0,0,-10, -10,0,5,10,10,5,0,-10, -10,5,5,10,10,5,5,-10, -10,0,10,10,10,10,0,-10, -10,10,10,10,10,10,10,-10, -10,5,0,0,0,0,5,-10, -20,-10,-10,-10,-10,-10,-10,-20],
+        r: [0,0,0,0,0,0,0,0, 5,10,10,10,10,10,10,5, -5,0,0,0,0,0,0,-5, -5,0,0,0,0,0,0,-5, -5,0,0,0,0,0,0,-5, -5,0,0,0,0,0,0,-5, -5,0,0,0,0,0,0,-5, 0,0,0,5,5,0,0,0],
+        q: [-20,-10,-10,-5,-5,-10,-10,-20, -10,0,0,0,0,0,0,-10, -10,0,5,5,5,5,0,-10, -5,0,5,5,5,5,0,-5, 0,0,5,5,5,5,0,-5, -10,5,5,5,5,5,0,-10, -10,0,5,0,0,0,0,-10, -20,-10,-10,-5,-5,-10,-10,-20],
+        k: [-30,-40,-40,-50,-50,-40,-40,-30, -30,-40,-40,-50,-50,-40,-40,-30, -30,-40,-40,-50,-50,-40,-40,-30, -30,-40,-40,-50,-50,-40,-40,-30, -20,-30,-30,-40,-40,-30,-30,-20, -10,-20,-20,-20,-20,-20,-20,-10, 20,20,0,0,0,0,20,20, 20,30,10,0,0,10,30,20]
+      };
+    }
+
+    setChessCore(core) { this._core = core; }
+
+    _evalBoard(inst) {
+      const board = inst.board();
+      let score = 0;
+      for (let r = 0; r < 8; r++) {
+        for (let f = 0; f < 8; f++) {
+          const sq = board[r][f];
+          if (!sq) continue;
+          const base = this._val[sq.type] || 0;
+          const pstIdx = sq.color === 'w' ? (r * 8 + f) : ((7 - r) * 8 + f);
+          const pos = (this._pst[sq.type] && this._pst[sq.type][pstIdx]) || 0;
+          score += sq.color === 'w' ? (base + pos) : -(base + pos);
+        }
+      }
+      return inst.turn() === 'w' ? score : -score;
+    }
+
+    _orderMoves(moves) {
+      return moves.slice().sort((a, b) => {
+        const sa = (a.captured ? (this._val[a.captured] || 100) * 10 : 0) + (a.promotion ? 800 : 0);
+        const sb = (b.captured ? (this._val[b.captured] || 100) * 10 : 0) + (b.promotion ? 800 : 0);
+        return sb - sa;
+      });
+    }
+
+    _negamax(inst, depth, alpha, beta) {
+      const isCheckmate = (typeof inst.isCheckmate === 'function' ? inst.isCheckmate() : (typeof inst.in_checkmate === 'function' ? inst.in_checkmate() : false));
+      if (isCheckmate) return -9900 - depth * 10;
+      const isDraw = (typeof inst.isDraw === 'function' ? inst.isDraw() : (typeof inst.in_draw === 'function' ? inst.in_draw() : false));
+      if (isDraw) return 0;
+      if (depth <= 0) return this._evalBoard(inst);
+
+      const moves = this._orderMoves(inst.moves({ verbose: true }) || []);
+      if (!moves.length) return 0;
+      let best = -Infinity;
+      for (let i = 0; i < moves.length; i++) {
+        inst.move(moves[i]);
+        const val = -this._negamax(inst, depth - 1, -beta, -alpha);
+        inst.undo();
+        if (val > best) best = val;
+        if (val > alpha) alpha = val;
+        if (alpha >= beta) break;
+      }
+      return best;
+    }
+
+    query(fen) {
+      if (!this._core || !this._core.isReady()) return null;
+      const inst = this._core._createInstance(fen);
+      if (!inst) return null;
+      const legal = this._orderMoves(inst.moves({ verbose: true }) || []);
+      if (!legal.length) return null;
+
+      // Fast depth-2 search (or depth-1 when branching is very high) to keep UI snappy
+      const depth = legal.length > 38 ? 0 : 1;
+      const scored = [];
+      for (let i = 0; i < legal.length; i++) {
+        const mv = legal[i];
+        inst.move(mv);
+        const cp = -this._negamax(inst, depth, -30000, 30000);
+        inst.undo();
+        scored.push({ move: (mv.from + mv.to + (mv.promotion || '')).toLowerCase(), cp: Math.round(cp) });
+      }
+      scored.sort((a, b) => b.cp - a.cp);
+      return { source: this.name, depth: depth + 1, moves: scored.slice(0, 5), isLocal: true };
+    }
+  }
+
   class EngineManager {
     constructor() {
       this._chessDb = new ChessDbAdapter();
+      this._lichess = new LichessCloudEvalAdapter(3);
       this._stockfishOnline = new StockfishOnlineAdapter(12);
+      this._local = new LocalFallbackEngine();
+      this._adapters = [this._chessDb, this._lichess, this._stockfishOnline];
+      this._cooldownUntil = new Map();
+      this._failStreak = new Map();
       this.connectionState = 'idle';
-      this.lastSource = 'ChessDB + SF';
+      this.lastSource = 'ChessDB + Lichess + SF';
       this.lastDepth = 12;
       this.lastLatency = 0;
       this.lastError = null;
     }
 
+    setChessCore(core) {
+      this._local.setChessCore(core);
+    }
+
+    _isCoolingDown(name) {
+      const until = this._cooldownUntil.get(name) || 0;
+      return Date.now() < until;
+    }
+
+    _recordSuccess(name) {
+      this._failStreak.set(name, 0);
+      this._cooldownUntil.delete(name);
+    }
+
+    _recordFailure(name, err) {
+      const streak = (this._failStreak.get(name) || 0) + 1;
+      this._failStreak.set(name, streak);
+      // Respect HTTP 429 rate limits with cooldown instead of hammering the API
+      if (err && (err.code === 'RATE_LIMIT' || err.status === 429)) {
+        const cd = err.retryAfterMs > 0 ? err.retryAfterMs : 18000;
+        this._cooldownUntil.set(name, Date.now() + cd);
+      } else if (err && err.status === 404) {
+        // Cache miss on Lichess cloud-eval is normal; don't penalize heavily
+        this._failStreak.set(name, 0);
+      } else if (streak >= 2) {
+        this._cooldownUntil.set(name, Date.now() + 6000);
+      }
+    }
+
+    _tryLocalFallback(t0, reason) {
+      const localRes = this._local.query(this._lastQueriedFen);
+      if (localRes && localRes.moves && localRes.moves.length) {
+        this.connectionState = 'fallback';
+        this.lastSource = 'Local (fallback)';
+        this.lastDepth = localRes.depth || 2;
+        this.lastLatency = Date.now() - t0;
+        this.lastError = reason || null;
+        return localRes;
+      }
+      return null;
+    }
+
     async query(fen, signal, options = {}) {
       const t0 = Date.now();
+      this._lastQueriedFen = fen;
       this.connectionState = 'connecting';
       this.lastError = null;
+
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        const fb = this._tryLocalFallback(t0, 'Offline');
+        if (fb) return fb;
         this.connectionState = 'error';
         this.lastSource = 'Offline';
         this.lastError = 'Tidak ada koneksi internet';
@@ -1262,40 +1477,61 @@
       }
 
       const fastMode = Boolean(options && options.fastMode);
-      const cdbTimeout = fastMode ? 1300 : 1800;
-      const sfTimeout = fastMode ? 1800 : 2600;
+      const timeouts = {
+        ChessDB: fastMode ? 1200 : 1700,
+        LichessEval: fastMode ? 1100 : 1600,
+        StockfishOnline: fastMode ? 1700 : 2400
+      };
+
+      const activeAdapters = this._adapters.filter(a => !this._isCoolingDown(a.name));
+      if (!activeAdapters.length) {
+        const fb = this._tryLocalFallback(t0, 'All APIs cooling down');
+        if (fb) return fb;
+        this.connectionState = 'error';
+        this.lastSource = 'Rate Limit';
+        this.lastError = 'Semua API sedang cooldown';
+        throw new EngineError('RATE_LIMIT', this.lastError);
+      }
 
       const controllers = [];
       const abortAll = () => { for (const c of controllers) { try { c.abort(); } catch (_) {} } };
-      const runTask = (adapter, timeoutMs) => {
+      const runTask = (adapter) => {
         const c = new AbortController();
         controllers.push(c);
         if (signal) {
           if (signal.aborted) c.abort();
           else signal.addEventListener('abort', () => { try { c.abort(); } catch (_) {} }, { once: true });
         }
-        return adapter.query(fen, c.signal, timeoutMs);
+        return adapter.query(fen, c.signal, timeouts[adapter.name] || 1800)
+          .then(res => {
+            this._recordSuccess(adapter.name);
+            return res;
+          })
+          .catch(err => {
+            if (!(signal && signal.aborted) && err && err.name !== 'AbortError') {
+              this._recordFailure(adapter.name, err);
+            }
+            throw err;
+          });
       };
 
-      const pCdb = runTask(this._chessDb, cdbTimeout);
-      const pSf = runTask(this._stockfishOnline, sfTimeout);
-      pCdb.catch(() => {});
-      pSf.catch(() => {});
+      const tasks = activeAdapters.map(runTask);
+      tasks.forEach(p => p.catch(() => {}));
 
       try {
         let result = null;
         if (fastMode) {
-          // Bullet / <=65s: pure speed race — first valid response wins immediately
-          result = await Promise.any([pCdb, pSf]);
+          // Bullet / <=65s: pure speed race across healthy APIs
+          result = await Promise.any(tasks);
         } else {
-          // Standard / rapid: first valid response wins, with tiny 260ms grace for multi-move ChessDB
-          const first = await Promise.any([pCdb, pSf]);
+          // Standard / rapid: first valid response wins, tiny 260ms grace for multi-move variety
+          const first = await Promise.any(tasks);
           if (first && first.moves && first.moves.length >= 2) {
             result = first;
           } else {
             const grace = new Promise(resolve => window.setTimeout(() => resolve(null), 260));
             const multi = await Promise.race([
-              Promise.allSettled([pCdb, pSf]).then(rs => {
+              Promise.allSettled(tasks).then(rs => {
                 for (const r of rs) {
                   if (r.status === 'fulfilled' && r.value && r.value.moves && r.value.moves.length >= 2) {
                     return r.value;
@@ -1320,9 +1556,11 @@
       } catch (e) {
         abortAll();
         if (signal && signal.aborted) throw new DOMException('aborted', 'AbortError');
+        const fb = this._tryLocalFallback(t0, e && e.message);
+        if (fb) return fb;
         this.connectionState = 'error';
         this.lastSource = 'API Error';
-        this.lastError = e.message || 'API request failed';
+        this.lastError = (e && e.message) || 'API request failed';
         throw new EngineError('API_FAILED', this.lastError);
       }
     }
@@ -1333,7 +1571,7 @@
     }
 
     getStateLabel() {
-      return { idle: 'Siap', connecting: 'Sinkron…', online: 'Online', error: 'Terputus' }[this.connectionState] || 'Online';
+      return { idle: 'Siap', connecting: 'Sinkron…', online: 'Online', fallback: 'Fallback', error: 'Terputus' }[this.connectionState] || 'Online';
     }
   }
 
@@ -1554,8 +1792,10 @@
             return { ok: false, reason: 'NO_LEGAL_MOVES', retryMs: this._scheduleRetry(fen), moves: [] };
           }
           rawMoves = legal;
-          if (this._cache.size >= this._cacheMax) this._cache.delete(this._cache.keys().next().value);
-          this._cache.set(fen, { moves: legal, source: res.source, depth: res.depth });
+          if (!res.isLocal) {
+            if (this._cache.size >= this._cacheMax) this._cache.delete(this._cache.keys().next().value);
+            this._cache.set(fen, { moves: legal, source: res.source, depth: res.depth });
+          }
         }
 
         this._lastEngineLines = rawMoves.map(m => ({ ...m }));
@@ -2984,6 +3224,7 @@
   const fenManager = new FenManager(chessCore, errors);
   const humanCheck = new HumanCheckAnalyzer();
   const engineManager = new EngineManager();
+  engineManager.setChessCore(chessCore);
   const analysisManager = new AnalysisManager(chessCore, engineManager, settings, cleanup, errors);
   const autoMove = new AutoMoveController(boardDetector, chessCore, settings, cleanup, errors, {
     onAutoDisabled: () => {
