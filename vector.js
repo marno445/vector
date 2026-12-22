@@ -1,0 +1,2520 @@
+/**
+ * VECTOR Chess Analysis Overlay — v2.5.0
+ *
+ * Updates in v2.2.0:
+ *  - Removed separate VECTOR badge text button; profile pill now toggles the popup
+ *    (supports both smooth drag AND tap/click detection with 6px threshold).
+ *  - Smooth morph/scale popup open/close animation.
+ *  - Split popup into 2 views via Settings gear icon:
+ *      * Main (Stats): Mini board preview, live move history (SAN/UCI), top-3 move cards,
+ *        status/API pill, and client-side Human Check score (1–100) with sub-metrics.
+ *      * Settings: Elo/Strength, Title Badge, Opacity, Thickness, Arrow Colors, Human Timing.
+ *  - Honest disclaimer in code & UI: Human Check is a local heuristic based on observed
+ *    move accuracy/ACPL/timing variance, NOT Chess.com's proprietary server anti-cheat.
+ *
+ * Preserved from v2.1.x:
+ *  - Online API race (ChessDB + StockfishOnline) with validation & AbortController
+ *  - Strict chess.js validator + automatic CDN loader
+ *  - Zero-leak CleanupManager, centralized ErrorHandler, scoped BoardDetector, FenManager
+ */
+(() => {
+  'use strict';
+
+  if (window.__cv && typeof window.__cv.stop === 'function') {
+    window.__cv.stop();
+    return;
+  }
+
+  // =========================================================================
+  // CONSTANTS & PRESETS
+  // =========================================================================
+  const LEVELS = Object.freeze([
+    { name: 'Low', elo: 600, desc: 'Pemula' },
+    { name: 'Medium', elo: 1300, desc: 'Club player' },
+    { name: 'Hard', elo: 2000, desc: 'Kuat' },
+    { name: 'Max', elo: 2700, desc: 'Near-perfect' }
+  ]);
+
+  const BADGES = Object.freeze(['AUTO', 'NONE', 'NM', 'CM', 'FM', 'IM', 'GM', 'WGM', 'WIM', 'WFM', 'WCM']);
+
+  const BADGE_STYLES = Object.freeze({
+    GM:  { bg: 'linear-gradient(135deg,#dc2626,#7f1d1d)', fg: '#fff' },
+    IM:  { bg: 'linear-gradient(135deg,#f97316,#b45309)', fg: '#fff' },
+    FM:  { bg: 'linear-gradient(135deg,#facc15,#a16207)', fg: '#1e1b18' },
+    CM:  { bg: 'linear-gradient(135deg,#a855f7,#6b21a8)', fg: '#fff' },
+    NM:  { bg: 'linear-gradient(135deg,#06b6d4,#0e7490)', fg: '#fff' },
+    WGM: { bg: 'linear-gradient(135deg,#ec4899,#9d174d)', fg: '#fff' },
+    WIM: { bg: 'linear-gradient(135deg,#f472b6,#be185d)', fg: '#fff' },
+    WFM: { bg: 'linear-gradient(135deg,#fbcfe8,#f472b6)', fg: '#831843' },
+    WCM: { bg: 'linear-gradient(135deg,#fce7f3,#fbcfe8)', fg: '#831843' }
+  });
+
+  const PERSONA_LABELS = Object.freeze({
+    aggressive: 'Agresif',
+    positional: 'Posisional',
+    tactical: 'Taktikal',
+    balanced: 'Seimbang'
+  });
+
+  const DEFAULT_SETTINGS = Object.freeze({
+    levelIdx: 1,
+    elo: 1300,
+    autoElo: true,
+    badgeChoice: 'AUTO',
+    arrowColors: ['#38bdf8', '#fbbf24', '#f87171'],
+    overlayOpacity: 0.92,
+    arrowThickness: 1.0,
+    humanTiming: true
+  });
+
+  const STORAGE_KEY = 'vector_chess_settings_v22';
+  const START_PLACEMENT = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR';
+
+  // =========================================================================
+  // 1. CleanupManager — Zero-leak resource registry
+  // =========================================================================
+  class CleanupManager {
+    constructor() {
+      this._listeners = [];
+      this._observers = new Set();
+      this._timeouts = new Set();
+      this._intervals = new Set();
+      this._rafs = new Set();
+      this._abortControllers = new Set();
+      this._nodes = new Set();
+      this._disposables = new Set();
+      this._stopped = false;
+    }
+
+    get stopped() { return this._stopped; }
+
+    addListener(target, type, handler, options) {
+      if (!target || typeof target.addEventListener !== 'function') return () => {};
+      target.addEventListener(type, handler, options);
+      const entry = { target, type, handler, options };
+      this._listeners.push(entry);
+      return () => {
+        const idx = this._listeners.indexOf(entry);
+        if (idx !== -1) {
+          this._listeners.splice(idx, 1);
+          try { target.removeEventListener(type, handler, options); } catch (_) {}
+        }
+      };
+    }
+
+    trackObserver(observer) {
+      if (observer && typeof observer.disconnect === 'function') this._observers.add(observer);
+      return observer;
+    }
+
+    setTimeout(fn, ms) {
+      if (this._stopped) return 0;
+      const id = window.setTimeout(() => {
+        this._timeouts.delete(id);
+        if (!this._stopped) fn();
+      }, ms);
+      this._timeouts.add(id);
+      return id;
+    }
+
+    clearTimeout(id) {
+      if (id) {
+        window.clearTimeout(id);
+        this._timeouts.delete(id);
+      }
+    }
+
+    requestAnimationFrame(fn) {
+      if (this._stopped) return 0;
+      const id = window.requestAnimationFrame((ts) => {
+        this._rafs.delete(id);
+        if (!this._stopped) fn(ts);
+      });
+      this._rafs.add(id);
+      return id;
+    }
+
+    createAbortController() {
+      const controller = new AbortController();
+      this._abortControllers.add(controller);
+      return controller;
+    }
+
+    releaseAbortController(controller) {
+      if (controller) this._abortControllers.delete(controller);
+    }
+
+    abortAll() {
+      for (const c of this._abortControllers) {
+        try { c.abort(); } catch (_) {}
+      }
+      this._abortControllers.clear();
+    }
+
+    trackNode(node) {
+      if (node) this._nodes.add(node);
+      return node;
+    }
+
+    onDispose(fn) {
+      if (typeof fn === 'function') this._disposables.add(fn);
+    }
+
+    cleanup() {
+      this._stopped = true;
+      this.abortAll();
+      for (const id of this._timeouts) { try { window.clearTimeout(id); } catch (_) {} }
+      this._timeouts.clear();
+      for (const id of this._intervals) { try { window.clearInterval(id); } catch (_) {} }
+      this._intervals.clear();
+      for (const id of this._rafs) { try { window.cancelAnimationFrame(id); } catch (_) {} }
+      this._rafs.clear();
+      for (const obs of this._observers) { try { obs.disconnect(); } catch (_) {} }
+      this._observers.clear();
+      for (const { target, type, handler, options } of this._listeners) {
+        try { target.removeEventListener(type, handler, options); } catch (_) {}
+      }
+      this._listeners.length = 0;
+      for (const dispose of this._disposables) { try { dispose(); } catch (_) {} }
+      this._disposables.clear();
+      for (const node of this._nodes) {
+        try { if (node && node.parentNode) node.parentNode.removeChild(node); } catch (_) {}
+      }
+      this._nodes.clear();
+    }
+
+    stats() {
+      return {
+        listeners: this._listeners.length,
+        observers: this._observers.size,
+        timeouts: this._timeouts.size,
+        intervals: this._intervals.size,
+        rafs: this._rafs.size,
+        abortControllers: this._abortControllers.size,
+        nodes: this._nodes.size
+      };
+    }
+  }
+
+  // =========================================================================
+  // 2. ErrorHandler — Centralized non-fatal error handling
+  // =========================================================================
+  class ErrorHandler {
+    constructor(maxHistory = 50) {
+      this._history = [];
+      this._maxHistory = maxHistory;
+      this._lastLogged = new Map();
+      this._throttleMs = 4000;
+    }
+
+    capture(code, error, meta = {}) {
+      const message = error instanceof Error ? error.message : String(error || code);
+      const entry = { code, message, meta, time: Date.now() };
+      this._history.push(entry);
+      if (this._history.length > this._maxHistory) this._history.shift();
+      const key = `${code}:${message}`;
+      const now = Date.now();
+      if (now - (this._lastLogged.get(key) || 0) >= this._throttleMs) {
+        this._lastLogged.set(key, now);
+        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+          console.warn(`[VECTOR:${code}]`, message, meta);
+        }
+      }
+      return entry;
+    }
+
+    getHistory() { return this._history.slice(); }
+  }
+
+  // =========================================================================
+  // 3. SettingsManager — Validated config + safe localStorage persistence
+  // =========================================================================
+  class SettingsManager {
+    constructor(errorHandler) {
+      this._errors = errorHandler;
+      this._data = { ...DEFAULT_SETTINGS, arrowColors: DEFAULT_SETTINGS.arrowColors.slice() };
+      this.load();
+    }
+
+    _clamp(v, min, max, fallback) {
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+    }
+
+    _sanitizeColor(c, fallback) {
+      return (typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c)) ? c : fallback;
+    }
+
+    load() {
+      try {
+        if (typeof window.localStorage === 'undefined') return;
+        const raw = window.localStorage.getItem(STORAGE_KEY);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') this.update(parsed, false);
+      } catch (e) {
+        this._errors.capture('SETTINGS_LOAD', e);
+      }
+    }
+
+    save() {
+      try {
+        if (typeof window.localStorage === 'undefined') return;
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(this._data));
+      } catch (e) {
+        this._errors.capture('SETTINGS_SAVE', e);
+      }
+    }
+
+    get() {
+      return { ...this._data, arrowColors: this._data.arrowColors.slice() };
+    }
+
+    update(patch, persist = true) {
+      if (!patch || typeof patch !== 'object') return this.get();
+      const next = { ...this._data, arrowColors: this._data.arrowColors.slice() };
+      if (patch.levelIdx !== undefined) next.levelIdx = Math.round(this._clamp(patch.levelIdx, 0, LEVELS.length - 1, next.levelIdx));
+      if (patch.elo !== undefined) next.elo = Math.round(this._clamp(patch.elo, 100, 4000, next.elo));
+      if (patch.autoElo !== undefined) next.autoElo = Boolean(patch.autoElo);
+      if (patch.badgeChoice !== undefined && BADGES.includes(patch.badgeChoice)) next.badgeChoice = patch.badgeChoice;
+      if (Array.isArray(patch.arrowColors) && patch.arrowColors.length === 3) {
+        next.arrowColors = patch.arrowColors.map((c, i) => this._sanitizeColor(c, DEFAULT_SETTINGS.arrowColors[i]));
+      }
+      if (patch.overlayOpacity !== undefined) next.overlayOpacity = this._clamp(patch.overlayOpacity, 0.25, 1.0, next.overlayOpacity);
+      if (patch.arrowThickness !== undefined) next.arrowThickness = this._clamp(patch.arrowThickness, 0.5, 2.0, next.arrowThickness);
+      if (patch.humanTiming !== undefined) next.humanTiming = Boolean(patch.humanTiming);
+      this._data = next;
+      if (persist) this.save();
+      return this.get();
+    }
+  }
+
+  // =========================================================================
+  // 4. ChessCore — Strict chess.js wrapper + CDN auto-loader
+  // =========================================================================
+  class ChessCore {
+    constructor(ChessCtor, errorHandler) {
+      this._Chess = ChessCtor || window.__CV_CHESS_CTOR__ || window.Chess || null;
+      this._errors = errorHandler;
+      this._game = null;
+      if (typeof this._Chess === 'function') this.setConstructor(this._Chess);
+    }
+
+    isReady() { return typeof this._Chess === 'function' && this._game !== null; }
+
+    setConstructor(ChessCtor) {
+      if (typeof ChessCtor !== 'function') return false;
+      try {
+        this._Chess = ChessCtor;
+        this._game = new ChessCtor();
+        return true;
+      } catch (e) {
+        this._errors.capture('CHESSJS_INIT', e);
+        return false;
+      }
+    }
+
+    async autoLoad(onStatus) {
+      if (this.isReady()) return true;
+      const existing = window.__CV_CHESS_CTOR__ || window.Chess;
+      if (typeof existing === 'function') return this.setConstructor(existing);
+
+      const umdUrls = [
+        'https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js',
+        'https://cdn.jsdelivr.net/npm/chess.js@0.12.1/chess.min.js',
+        'https://unpkg.com/chess.js@0.12.1/chess.js'
+      ];
+      if (onStatus) onStatus('Memuat chess.js…');
+
+      for (const url of umdUrls) {
+        const ok = await new Promise((resolve) => {
+          try {
+            const sc = document.createElement('script');
+            sc.src = url;
+            sc.async = true;
+            const timer = window.setTimeout(() => { sc.remove(); resolve(false); }, 4500);
+            sc.onload = () => { window.clearTimeout(timer); resolve(typeof window.Chess === 'function'); };
+            sc.onerror = () => { window.clearTimeout(timer); sc.remove(); resolve(false); };
+            (document.head || document.documentElement).appendChild(sc);
+          } catch (_) {
+            resolve(false);
+          }
+        });
+        if (ok && this.setConstructor(window.Chess)) return true;
+      }
+
+      try {
+        const mod = await import('https://cdn.jsdelivr.net/npm/chess.js@1.0.0-beta.8/+esm');
+        if (mod && typeof mod.Chess === 'function' && this.setConstructor(mod.Chess)) {
+          window.Chess = mod.Chess;
+          return true;
+        }
+      } catch (e) {
+        this._errors.capture('CHESSJS_AUTOLOAD_ESM', e);
+      }
+      this._errors.capture('CHESSJS_AUTOLOAD_FAILED', 'Gagal memuat chess.js dari CDN (CSP/offline)');
+      return false;
+    }
+
+    _createInstance(fen) {
+      if (typeof this._Chess !== 'function') return null;
+      try { return fen ? new this._Chess(fen) : new this._Chess(); } catch (_) { return null; }
+    }
+
+    validateFen(fen) {
+      if (!this.isReady() || typeof fen !== 'string') return { valid: false, error: 'chess.js unavailable' };
+      const trimmed = fen.trim();
+      try {
+        if (typeof this._game.validate_fen === 'function') {
+          const res = this._game.validate_fen(trimmed);
+          return { valid: !!res.valid, error: res.error || null };
+        }
+        if (typeof this._Chess.validateFen === 'function') {
+          const res = this._Chess.validateFen(trimmed);
+          return { valid: !!res.ok, error: res.error || null };
+        }
+        const inst = new this._Chess();
+        inst.load(trimmed);
+        return { valid: true, error: null };
+      } catch (e) {
+        return { valid: false, error: e.message || 'Invalid FEN' };
+      }
+    }
+
+    loadFen(fen) {
+      if (!this.isReady()) return false;
+      const check = this.validateFen(fen);
+      if (!check.valid) return false;
+      try { return this._game.load(fen.trim()) !== false; } catch (_) { return false; }
+    }
+
+    getFen() { return this.isReady() ? this._game.fen() : null; }
+    getTurn() { return this.isReady() ? this._game.turn() : null; }
+    reset() { if (this.isReady()) this._game.reset(); }
+
+    findMoveLeadingToPlacement(prevFen, targetPlacement) {
+      if (!this.isReady() || !prevFen || !targetPlacement) return null;
+      const inst = this._createInstance(prevFen);
+      if (!inst) return null;
+      let legal;
+      try { legal = inst.moves({ verbose: true }) || []; } catch (_) { return null; }
+      for (const mv of legal) {
+        const clone = this._createInstance(prevFen);
+        if (!clone) continue;
+        try {
+          const applied = clone.move({ from: mv.from, to: mv.to, promotion: mv.promotion });
+          if (!applied) continue;
+          if (clone.fen().split(' ')[0] === targetPlacement) {
+            return {
+              move: applied,
+              newFen: clone.fen(),
+              uci: applied.from + applied.to + (applied.promotion || '')
+            };
+          }
+        } catch (_) {}
+      }
+      return null;
+    }
+
+    filterLegalMoves(fen, moves) {
+      if (!this.isReady() || !Array.isArray(moves) || !moves.length) return [];
+      const inst = this._createInstance(fen);
+      if (!inst) return [];
+      let legal;
+      try { legal = inst.moves({ verbose: true }) || []; } catch (_) { return []; }
+      if (!legal.length) return [];
+      const legalSet = new Set(legal.map(m => m.from + m.to + (m.promotion || '')));
+      return moves.filter(m => m && typeof m.move === 'string' && legalSet.has(m.move.toLowerCase()));
+    }
+
+    getGameStatus(fen) {
+      const inst = fen ? this._createInstance(fen) : this._game;
+      if (!inst) return { ready: false, inCheck: false, checkmate: false, stalemate: false, draw: false, gameOver: false };
+      const call = (v1, v0) => {
+        if (typeof inst[v1] === 'function') return !!inst[v1]();
+        if (typeof inst[v0] === 'function') return !!inst[v0]();
+        return false;
+      };
+      return {
+        ready: true,
+        inCheck: call('isCheck', 'in_check'),
+        checkmate: call('isCheckmate', 'in_checkmate'),
+        stalemate: call('isStalemate', 'in_stalemate'),
+        draw: call('isDraw', 'in_draw'),
+        gameOver: call('isGameOver', 'game_over'),
+        turn: inst.turn()
+      };
+    }
+  }
+
+  // =========================================================================
+  // 5. BoardDetector — Scoped DOM board/piece reader & stability tracking
+  // =========================================================================
+  class BoardDetector {
+    constructor(errorHandler) {
+      this._errors = errorHandler;
+      this._cachedBoard = null;
+      this._lastColors = null;
+      this._lastProfile = { username: null, elo: null, avatar: null, title: null };
+      this._lastProfileAt = 0;
+    }
+
+    getBoard() {
+      if (this._cachedBoard && this._cachedBoard.isConnected) return this._cachedBoard;
+      try {
+        this._cachedBoard =
+          document.querySelector('wc-chess-board') ||
+          document.querySelector('.board') ||
+          document.querySelector('[class*="board-layout-chessboard"] [class*="board"]') ||
+          document.querySelector('[class*="board"]');
+      } catch (e) {
+        this._errors.capture('BOARD_QUERY', e);
+        this._cachedBoard = null;
+      }
+      return this._cachedBoard;
+    }
+
+    getBoardRect() {
+      const b = this.getBoard();
+      if (!b) return null;
+      try {
+        const rect = b.getBoundingClientRect();
+        return (rect && rect.width >= 40 && rect.height >= 40) ? rect : null;
+      } catch (_) { return null; }
+    }
+
+    isFlipped() {
+      const b = this.getBoard();
+      if (!b) return false;
+      const cls = typeof b.className === 'string' ? b.className : '';
+      return Boolean(
+        cls.includes('flipped') ||
+        b.getAttribute('flipped') === 'true' ||
+        (typeof b.closest === 'function' && b.closest('.flipped, [class*="flipped"]'))
+      );
+    }
+
+    readPieces() {
+      const map = Object.create(null);
+      const b = this.getBoard();
+      if (!b) return { map, count: 0, ok: false, reason: 'BOARD_NOT_FOUND' };
+      try {
+        const nodes = b.querySelectorAll('.piece');
+        let count = 0;
+        for (let i = 0; i < nodes.length; i++) {
+          const el = nodes[i];
+          const cls = typeof el.className === 'string' ? el.className : '';
+          if (el.style && el.style.display === 'none') continue;
+          const m = cls.match(/\b([wb])([kqrbnp])\b/);
+          const sq = cls.match(/\bsquare-([1-8])([1-8])\b/);
+          if (m && sq) {
+            const file = parseInt(sq[1], 10) - 1;
+            const rank = parseInt(sq[2], 10) - 1;
+            map[rank * 8 + file] = m[1] === 'w' ? m[2].toUpperCase() : m[2];
+            count++;
+          }
+        }
+        return { map, count, ok: count > 0, reason: count > 0 ? null : 'NO_PIECES' };
+      } catch (e) {
+        this._errors.capture('READ_PIECES', e);
+        return { map, count: 0, ok: false, reason: 'DOM_ERROR' };
+      }
+    }
+
+    mapToPlacement(map) {
+      const rows = [];
+      for (let r = 7; r >= 0; r--) {
+        let row = '';
+        let empty = 0;
+        for (let f = 0; f < 8; f++) {
+          const p = map[r * 8 + f];
+          if (!p) empty++;
+          else {
+            if (empty) { row += empty; empty = 0; }
+            row += p;
+          }
+        }
+        if (empty) row += empty;
+        rows.push(row);
+      }
+      return rows.join('/');
+    }
+
+    /**
+     * Parse clock text like "7:24", "0:08.4", "1:02:10", or "8.2" into seconds.
+     */
+    parseClockSeconds(txt) {
+      if (!txt || typeof txt !== 'string') return null;
+      const clean = txt.trim();
+      let m = clean.match(/\b(\d{1,2}):(\d{2}):(\d{2})\b/);
+      if (m) return (+m[1]) * 3600 + (+m[2]) * 60 + (+m[3]);
+      m = clean.match(/\b(\d{1,3}):(\d{2})(?:\.(\d+))?\b/);
+      if (m) return (+m[1]) * 60 + (+m[2]) + (m[3] ? parseFloat('0.' + m[3]) : 0);
+      m = clean.match(/^(\d{1,2})\.(\d)$/);
+      if (m) return (+m[1]) + parseFloat('0.' + m[2]);
+      return null;
+    }
+
+    /**
+     * Read the user's own bottom clock timer in seconds (returns null if unavailable).
+     */
+    readMyClockSeconds() {
+      try {
+        const selectors = [
+          '.clock-bottom .clock-time-monospace',
+          '.clock-bottom',
+          '[class*="clock-bottom"]',
+          '[data-cy="clock-bottom"]',
+          '.player-bottom [class*="clock"]',
+          '[class*="player-bottom"] [class*="clock"]'
+        ];
+        for (const sel of selectors) {
+          const el = document.querySelector(sel);
+          if (!el) continue;
+          const sec = this.parseClockSeconds(el.textContent || '');
+          if (sec !== null && sec >= 0 && sec <= 86400) return sec;
+        }
+        // Fallback: look for bottom-right clock element near/below board
+        const bRect = this.getBoardRect();
+        if (bRect) {
+          const clocks = document.querySelectorAll('[class*="clock"]');
+          for (let i = 0; i < clocks.length; i++) {
+            const el = clocks[i];
+            const r = el.getBoundingClientRect();
+            if (!r.width || !r.height) continue;
+            if (r.top < bRect.bottom - 18) continue;
+            const sec = this.parseClockSeconds(el.textContent || '');
+            if (sec !== null && sec >= 0 && sec <= 86400) return sec;
+          }
+        }
+      } catch (e) {
+        this._errors.capture('READ_CLOCK', e);
+      }
+      return null;
+    }
+
+    /**
+     * Detect game-over states rendered in DOM (resignation flag, modal text, timeout, draw).
+     * Returns { over: true, reason: 'resign'|'timeout'|'checkmate'|'stalemate'|'draw'|'abandoned', label } or null.
+     */
+    detectGameResult() {
+      try {
+        // 1. Check board resignation flag icon (red flag on king in Chess.com)
+        const bd = this.getBoard();
+        if (bd) {
+          const flagEl = bd.querySelector(
+            '[class*="resign"], [class*="icon-flag"], [class*="white-flag"], [class*="red-flag"], .game-over-icon-resign, [data-cy*="resign"]'
+          );
+          if (flagEl) {
+            return { over: true, reason: 'resign', label: 'Lawan menyerah' };
+          }
+        }
+
+        // 2. Check game-over modal / header / status banner text
+        const textSelectors = [
+          '.game-over-modal-content',
+          '.game-over-header-component',
+          '[data-cy="game-over-modal"]',
+          '.board-modal-component',
+          '.live-game-over-modal'
+        ];
+        for (const sel of textSelectors) {
+          const el = document.querySelector(sel);
+          if (!el) continue;
+          const t = (el.textContent || '').toLowerCase();
+          if (!t) continue;
+          if (/resign|menyerah|gave up/.test(t)) return { over: true, reason: 'resign', label: 'Lawan menyerah' };
+          if (/on time|waktu habis|timeout|flagged/.test(t)) return { over: true, reason: 'timeout', label: 'Waktu habis' };
+          if (/abandon|meninggalkan/.test(t)) return { over: true, reason: 'abandoned', label: 'Lawan keluar' };
+          if (/checkmate|skakmat/.test(t)) return { over: true, reason: 'checkmate', label: 'Checkmate' };
+          if (/stalemate|pat/.test(t)) return { over: true, reason: 'stalemate', label: 'Stalemate' };
+          if (/draw|seri|remis/.test(t)) return { over: true, reason: 'draw', label: 'Seri / Draw' };
+        }
+      } catch (e) {
+        this._errors.capture('DETECT_GAME_RESULT', e);
+      }
+      return null;
+    }
+
+    sampleBoardColors() {
+      if (this._lastColors) return this._lastColors;
+      try {
+        const l = document.querySelector('[class*="square"][class*="light"], .light-square, .square.light');
+        const d = document.querySelector('[class*="square"][class*="dark"], .dark-square, .square.dark');
+        if (l && d) {
+          const lc = getComputedStyle(l).backgroundColor;
+          const dc = getComputedStyle(d).backgroundColor;
+          if (lc && dc && lc !== 'rgba(0, 0, 0, 0)' && dc !== 'rgba(0, 0, 0, 0)' && lc !== dc) {
+            this._lastColors = { light: lc, dark: dc };
+            return this._lastColors;
+          }
+        }
+      } catch (_) {}
+      return { light: '#eadcba', dark: '#a97c50' };
+    }
+
+    parseRating(txt) {
+      if (!txt || typeof txt !== 'string') return null;
+      const m = txt.match(/\((\d{3,4})\)/) || txt.match(/\b(\d{3,4})\b/);
+      if (!m) return null;
+      const v = parseInt(m[1], 10);
+      return (v >= 100 && v <= 4000) ? v : null;
+    }
+
+    detectProfile(force = false) {
+      const now = Date.now();
+      if (!force && now - this._lastProfileAt < 1200) return this._lastProfile;
+      this._lastProfileAt = now;
+      let elo = null, username = null, avatar = null, title = null;
+      try {
+        const bRect = this.getBoardRect();
+        const extractFrom = (c) => {
+          if (!c) return false;
+          const r = c.querySelector('.user-tagline-rating,[class*="rating"],[class*="Rating"]');
+          if (r) elo = this.parseRating(r.textContent) || elo;
+          const u = c.querySelector('[data-username],.user-tagline-username,[class*="username"],[class*="Username"]');
+          if (u) username = u.getAttribute('data-username') || (u.textContent || '').trim();
+          const t = c.querySelector('.user-title,[class*="title-badge"],[class*="user-title"]');
+          if (t) {
+            const v = (t.textContent || '').trim().toUpperCase();
+            if (/^(GM|IM|FM|CM|NM|WGM|WIM|WFM|WCM)$/.test(v)) title = v;
+          }
+          const img = c.querySelector('img');
+          if (img && img.src && /^https?:\/\//i.test(img.src)) avatar = img.src;
+          if (!elo) elo = this.parseRating(c.textContent || '');
+          return Boolean(elo || username);
+        };
+        for (const sel of ['.player-bottom', '[class*="player-bottom"]', '[class*="bottom-player"]', '.board-player-bottom']) {
+          const el = document.querySelector(sel);
+          if (el && extractFrom(el)) break;
+        }
+        if ((!elo || !username) && bRect) {
+          const cands = Array.from(document.querySelectorAll('div,span,a,p,section')).filter(el => {
+            const r = el.getBoundingClientRect();
+            if (!r.width || !r.height) return false;
+            if (r.top < bRect.bottom - 15 || r.top > window.innerHeight) return false;
+            const txt = (el.textContent || '').trim();
+            return /\(\d{3,4}\)/.test(txt) && txt.length < 90;
+          });
+          cands.sort((a, b) => {
+            const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+            return (ra.width * ra.height) - (rb.width * rb.height);
+          });
+          for (const cand of cands) {
+            let box = cand;
+            for (let up = 0; up < 3 && box && box.parentElement; up++) {
+              const rb = box.getBoundingClientRect();
+              if (rb.height > 160 || rb.width > window.innerWidth) break;
+              if (extractFrom(box)) break;
+              box = box.parentElement;
+            }
+            if (elo && username) break;
+          }
+        }
+      } catch (e) {
+        this._errors.capture('DETECT_PROFILE', e);
+      }
+      if (username) username = username.replace(/\(\d{3,4}\)/g, '').replace(/^@/, '').replace(/\.+$/, '').trim();
+      this._lastProfile = {
+        username: username || this._lastProfile.username,
+        elo: elo || this._lastProfile.elo,
+        avatar: avatar || this._lastProfile.avatar,
+        title: title || this._lastProfile.title
+      };
+      return this._lastProfile;
+    }
+  }
+
+  // =========================================================================
+  // 6. FenManager — Accurate history-tracked FEN + Move History
+  // =========================================================================
+  class FenManager {
+    constructor(chessCore, errorHandler) {
+      this._core = chessCore;
+      this._errors = errorHandler;
+      this._syncedFen = null;
+      this._historyTracked = false;
+      this._uncertainMetadata = false;
+      this._moveHistory = []; // [{ san, uci, color, timeMs }]
+    }
+
+    reset() {
+      this._syncedFen = null;
+      this._historyTracked = false;
+      this._uncertainMetadata = false;
+      this._moveHistory = [];
+      if (this._core.isReady()) this._core.reset();
+    }
+
+    getMoveHistory() {
+      return this._moveHistory.slice();
+    }
+
+    buildFen(placement, turn = 'w', castling = '-', epSquare = '-', halfmove = 0, fullmove = 1) {
+      return `${placement} ${turn} ${castling || '-'} ${epSquare || '-'} ${halfmove} ${fullmove}`;
+    }
+
+    _homeSquareCastling(map) {
+      let c = '';
+      if (map[4] === 'K') {
+        if (map[7] === 'R') c += 'K';
+        if (map[0] === 'R') c += 'Q';
+      }
+      if (map[60] === 'k') {
+        if (map[63] === 'r') c += 'k';
+        if (map[56] === 'r') c += 'q';
+      }
+      return c || '-';
+    }
+
+    syncPlacement(placement, map, inferredTurnIfBootstrap = 'w') {
+      if (!this._core.isReady()) return { fen: null, error: 'CHESSJS_NOT_READY' };
+
+      if (placement === START_PLACEMENT) {
+        const hadMoves = this._moveHistory.length > 0;
+        this._core.reset();
+        this._syncedFen = this._core.getFen();
+        this._historyTracked = true;
+        this._uncertainMetadata = false;
+        if (hadMoves) this._moveHistory = [];
+        return {
+          fen: this._syncedFen,
+          turn: this._core.getTurn(),
+          moveApplied: null,
+          historyTracked: true,
+          uncertainMetadata: false,
+          status: this._core.getGameStatus(this._syncedFen),
+          error: null
+        };
+      }
+
+      if (this._syncedFen) {
+        if (this._syncedFen.split(' ')[0] === placement) {
+          return {
+            fen: this._syncedFen,
+            turn: this._core.getTurn(),
+            moveApplied: null,
+            historyTracked: this._historyTracked,
+            uncertainMetadata: this._uncertainMetadata,
+            status: this._core.getGameStatus(this._syncedFen),
+            error: null
+          };
+        }
+
+        const matched = this._core.findMoveLeadingToPlacement(this._syncedFen, placement);
+        if (matched) {
+          this._core.loadFen(matched.newFen);
+          this._syncedFen = matched.newFen;
+          this._moveHistory.push({
+            san: matched.move.san || matched.uci,
+            uci: matched.uci,
+            color: matched.move.color || (this._core.getTurn() === 'w' ? 'b' : 'w'),
+            ts: Date.now()
+          });
+          return {
+            fen: this._syncedFen,
+            turn: this._core.getTurn(),
+            moveApplied: matched.move,
+            uci: matched.uci,
+            historyTracked: this._historyTracked,
+            uncertainMetadata: this._uncertainMetadata,
+            status: this._core.getGameStatus(this._syncedFen),
+            error: null
+          };
+        }
+
+        const parts = this._syncedFen.split(' ');
+        const altTurn = parts[1] === 'w' ? 'b' : 'w';
+        const altFen = `${parts[0]} ${altTurn} ${parts[2]} - ${parts[4]} ${parts[5]}`;
+        if (this._core.validateFen(altFen).valid) {
+          const altMatch = this._core.findMoveLeadingToPlacement(altFen, placement);
+          if (altMatch) {
+            this._core.loadFen(altMatch.newFen);
+            this._syncedFen = altMatch.newFen;
+            this._uncertainMetadata = true;
+            this._moveHistory.push({
+              san: altMatch.move.san || altMatch.uci,
+              uci: altMatch.uci,
+              color: altMatch.move.color || (this._core.getTurn() === 'w' ? 'b' : 'w'),
+              ts: Date.now()
+            });
+            return {
+              fen: this._syncedFen,
+              turn: this._core.getTurn(),
+              moveApplied: altMatch.move,
+              uci: altMatch.uci,
+              historyTracked: false,
+              uncertainMetadata: true,
+              status: this._core.getGameStatus(this._syncedFen),
+              error: null
+            };
+          }
+        }
+      }
+
+      const castling = this._homeSquareCastling(map);
+      const turn = inferredTurnIfBootstrap === 'b' ? 'b' : 'w';
+      const candidateFen = this.buildFen(placement, turn, castling, '-', 0, 1);
+      const check = this._core.validateFen(candidateFen);
+      if (!check.valid) {
+        const safeFen = this.buildFen(placement, turn, '-', '-', 0, 1);
+        const safeCheck = this._core.validateFen(safeFen);
+        if (!safeCheck.valid) {
+          this._errors.capture('FEN_SYNC_FAILED', safeCheck.error, { placement });
+          return { fen: null, error: safeCheck.error || 'INVALID_POSITION' };
+        }
+        this._core.loadFen(safeFen);
+      } else {
+        this._core.loadFen(candidateFen);
+      }
+
+      this._syncedFen = this._core.getFen();
+      this._historyTracked = false;
+      this._uncertainMetadata = true;
+      this._moveHistory = [];
+      return {
+        fen: this._syncedFen,
+        turn: this._core.getTurn(),
+        moveApplied: null,
+        historyTracked: false,
+        uncertainMetadata: true,
+        status: this._core.getGameStatus(this._syncedFen),
+        error: null
+      };
+    }
+
+    getCurrentFen() { return this._syncedFen; }
+    isMetadataUncertain() { return this._uncertainMetadata; }
+  }
+
+  // =========================================================================
+  // 7. HumanCheckAnalyzer — Client-side heuristic (1–100)
+  //    NOTE: Heuristic approximation ONLY (not Chess.com's server anti-cheat).
+  // =========================================================================
+  class HumanCheckAnalyzer {
+    constructor() {
+      this._records = []; // { uci, top1, cpLoss, timeMs }
+    }
+
+    reset() {
+      this._records = [];
+    }
+
+    recordPlayedMove({ uci, lastEngineLines, timeMs }) {
+      if (!uci) return;
+      let top1 = null;
+      let top3 = null;
+      let cpLoss = null;
+      // Score strictly when the engine returned multiple candidate moves
+      if (Array.isArray(lastEngineLines) && lastEngineLines.length >= 2) {
+        const best = lastEngineLines[0];
+        top1 = best.move === uci;
+        const idx = lastEngineLines.findIndex(l => l.move === uci);
+        top3 = idx !== -1 && idx < 3;
+        if (idx !== -1) {
+          cpLoss = Math.max(0, (best.cp || 0) - (lastEngineLines[idx].cp || 0));
+        } else {
+          cpLoss = 55;
+        }
+      } else if (Array.isArray(lastEngineLines) && lastEngineLines.length === 1) {
+        // Single-move response: record deviation honestly without assuming 0 cpLoss
+        if (lastEngineLines[0].move !== uci) {
+          top1 = false;
+          top3 = false;
+          cpLoss = 35;
+        }
+      }
+      this._records.push({
+        uci,
+        top1,
+        top3,
+        cpLoss,
+        timeMs: Number.isFinite(timeMs) && timeMs > 0 ? timeMs : null
+      });
+      if (this._records.length > 80) this._records.shift();
+    }
+
+    getSummary() {
+      const total = this._records.length;
+      const evalSamples = this._records.filter(r => r.top1 !== null);
+      const timeSamples = this._records.filter(r => r.timeMs !== null).map(r => r.timeMs);
+
+      if (total < 1) {
+        return {
+          score: null,
+          label: 'Belum ada data',
+          color: '#94a3b8',
+          samples: 0,
+          confidence: 'rendah',
+          top1Pct: null,
+          top3Pct: null,
+          acpl: null,
+          timeCv: null
+        };
+      }
+
+      const top1Pct = evalSamples.length
+        ? Math.round((evalSamples.filter(r => r.top1).length / evalSamples.length) * 100)
+        : null;
+      const top3Pct = evalSamples.length
+        ? Math.round((evalSamples.filter(r => r.top3).length / evalSamples.length) * 100)
+        : null;
+
+      // Robust ACPL (winsorized at 180 cp so one extreme slip doesn't dominate the average)
+      const acpl = evalSamples.length
+        ? Math.round(evalSamples.reduce((a, r) => a + Math.min(180, r.cpLoss || 0), 0) / evalSamples.length)
+        : null;
+
+      // Outlier-resistant timing CV: cap extreme AFK pauses at 3x median before computing CV
+      let timeCv = null;
+      if (timeSamples.length >= 2) {
+        const sorted = timeSamples.slice().sort((a, b) => a - b);
+        const mid = Math.floor(sorted.length / 2);
+        const median = sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+        const cap = Math.max(median * 3, 2500);
+        const trimmed = sorted.map(v => Math.min(v, cap));
+        const mean = trimmed.reduce((a, b) => a + b, 0) / trimmed.length;
+        const variance = trimmed.reduce((a, b) => a + Math.pow(b - mean, 2), 0) / trimmed.length;
+        timeCv = mean > 0 ? Math.sqrt(variance) / mean : 0;
+      }
+
+      // Weighted continuous heuristic (higher = more human-like variance, never artificially inflated)
+      // Weights: Top-1/Top-3 match (40%), Robust ACPL (30%), Outlier-trimmed Timing CV (30%)
+      let accScore = 70;
+      let acplScore = 68;
+      let timeScore = 64;
+
+      if (evalSamples.length >= 2) {
+        const t1Component = Math.max(15, Math.min(98, 100 - Math.max(0, top1Pct - 42) * 1.18));
+        const t3Component = top3Pct !== null
+          ? Math.max(25, Math.min(98, 100 - Math.max(0, top3Pct - 78) * 1.4))
+          : t1Component;
+        accScore = t1Component * 0.65 + t3Component * 0.35;
+
+        if (acpl <= 5) acplScore = 22 + acpl * 4;
+        else if (acpl <= 48) acplScore = 42 + ((acpl - 5) / 43) * 54;
+        else acplScore = Math.max(38, 96 - (acpl - 48) * 0.55);
+      }
+
+      if (timeCv !== null) {
+        if (timeCv < 0.12) timeScore = 18 + (timeCv / 0.12) * 20;
+        else if (timeCv < 0.35) timeScore = 38 + ((timeCv - 0.12) / 0.23) * 42;
+        else timeScore = Math.min(98, 80 + Math.min(18, (timeCv - 0.35) * 22));
+      }
+
+      const score = Math.max(1, Math.min(100, Math.round(accScore * 0.40 + acplScore * 0.30 + timeScore * 0.30)));
+      const confidence = total >= 15 ? 'tinggi' : (total >= 6 ? 'sedang' : 'rendah');
+
+      let label = 'Natural';
+      let color = '#4ade80';
+      if (total < 3) {
+        label = 'Sampel awal';
+        color = '#38bdf8';
+      } else if (score < 45) {
+        label = 'Terlalu konsisten';
+        color = '#f87171';
+      } else if (score < 72) {
+        label = 'Campuran';
+        color = '#fbbf24';
+      }
+
+      return { score, label, color, samples: total, confidence, top1Pct, top3Pct, acpl, timeCv };
+    }
+  }
+
+  // =========================================================================
+  // 8. EngineManager — Online API Race (ChessDB + StockfishOnline)
+  // =========================================================================
+  class EngineError extends Error {
+    constructor(code, message) {
+      super(message);
+      this.name = 'EngineError';
+      this.code = code;
+    }
+  }
+
+  function fetchWithTimeout(url, timeoutMs, externalSignal, options = {}) {
+    const controller = new AbortController();
+    const timer = window.setTimeout(
+      () => controller.abort(new EngineError('TIMEOUT', `Request timed out after ${timeoutMs}ms`)),
+      timeoutMs
+    );
+    const onAbort = () => controller.abort(externalSignal.reason || new DOMException('Aborted', 'AbortError'));
+    if (externalSignal) {
+      if (externalSignal.aborted) onAbort();
+      else externalSignal.addEventListener('abort', onAbort, { once: true });
+    }
+    return fetch(url, { ...options, signal: controller.signal }).finally(() => {
+      window.clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener('abort', onAbort);
+    });
+  }
+
+  function isValidUciString(uci) {
+    return typeof uci === 'string' && /^[a-h][1-8][a-h][1-8][qrbn]?$/i.test(uci);
+  }
+
+  class ChessDbAdapter {
+    constructor() { this.name = 'ChessDB'; }
+    async query(fen, signal) {
+      const url = 'https://www.chessdb.cn/cdb.php?action=queryall&board=' + encodeURIComponent(fen) + '&json=1';
+      let res;
+      try { res = await fetchWithTimeout(url, 3200, signal); } catch (e) {
+        if (signal && signal.aborted) throw new DOMException('aborted', 'AbortError');
+        if (e && e.name === 'AbortError') throw new EngineError('TIMEOUT', 'ChessDB timeout');
+        throw new EngineError('NETWORK', e.message || 'Network error');
+      }
+      if (!res.ok) throw new EngineError('HTTP_ERROR', `ChessDB HTTP ${res.status}`);
+      let json;
+      try { json = await res.json(); } catch (_) { throw new EngineError('INVALID_RESPONSE', 'ChessDB invalid JSON'); }
+      if (!json || !Array.isArray(json.moves) || !json.moves.length) throw new EngineError('EMPTY_RESPONSE', 'ChessDB empty moves');
+      const moves = json.moves
+        .filter(m => m && isValidUciString(m.uci) && Number.isFinite(Number(m.score)))
+        .map(m => ({ move: m.uci.toLowerCase(), cp: Number(m.score) }))
+        .sort((a, b) => b.cp - a.cp);
+      if (!moves.length) throw new EngineError('INVALID_RESPONSE', 'ChessDB moves failed validation');
+      return { source: this.name, depth: 12, moves };
+    }
+  }
+
+  class StockfishOnlineAdapter {
+    constructor(depth = 12) { this.name = 'StockfishOnline'; this.depth = depth; }
+    async query(fen, signal) {
+      const url = 'https://stockfish.online/api/s/v2.php?fen=' + encodeURIComponent(fen) + '&depth=' + this.depth;
+      let res;
+      try { res = await fetchWithTimeout(url, 4800, signal); } catch (e) {
+        if (signal && signal.aborted) throw new DOMException('aborted', 'AbortError');
+        if (e && e.name === 'AbortError') throw new EngineError('TIMEOUT', 'StockfishOnline timeout');
+        throw new EngineError('NETWORK', e.message || 'Network error');
+      }
+      if (!res.ok) throw new EngineError('HTTP_ERROR', `StockfishOnline HTTP ${res.status}`);
+      let json;
+      try { json = await res.json(); } catch (_) { throw new EngineError('INVALID_RESPONSE', 'StockfishOnline invalid JSON'); }
+      if (!json || typeof json.bestmove !== 'string') throw new EngineError('EMPTY_RESPONSE', 'StockfishOnline missing bestmove');
+      const match = json.bestmove.match(/bestmove\s+(\S+)/);
+      if (!match || !isValidUciString(match[1])) throw new EngineError('INVALID_RESPONSE', 'StockfishOnline invalid bestmove');
+      const turn = fen.split(' ')[1];
+      let cp = 0;
+      if (json.mate !== null && json.mate !== undefined && Number.isFinite(Number(json.mate))) {
+        const m = Number(json.mate);
+        cp = m > 0 ? 10000 - Math.abs(m) * 10 : -10000 + Math.abs(m) * 10;
+      } else if (Number.isFinite(Number(json.evaluation))) {
+        cp = Math.round(Number(json.evaluation) * 100);
+      }
+      if (turn === 'b') cp = -cp;
+      return { source: this.name, depth: this.depth, moves: [{ move: match[1].toLowerCase(), cp }] };
+    }
+  }
+
+  class EngineManager {
+    constructor() {
+      this._chessDb = new ChessDbAdapter();
+      this._stockfishOnline = new StockfishOnlineAdapter(12);
+      this.connectionState = 'idle';
+      this.lastSource = 'ChessDB + SF';
+      this.lastDepth = 12;
+      this.lastLatency = 0;
+      this.lastError = null;
+    }
+
+    async query(fen, signal) {
+      const t0 = Date.now();
+      this.connectionState = 'connecting';
+      this.lastError = null;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        this.connectionState = 'error';
+        this.lastSource = 'Offline';
+        this.lastError = 'Tidak ada koneksi internet';
+        throw new EngineError('OFFLINE', this.lastError);
+      }
+
+      const controllers = [];
+      const abortAll = () => { for (const c of controllers) { try { c.abort(); } catch (_) {} } };
+      const runTask = (adapter) => {
+        const c = new AbortController();
+        controllers.push(c);
+        if (signal) {
+          if (signal.aborted) c.abort();
+          else signal.addEventListener('abort', () => { try { c.abort(); } catch (_) {} }, { once: true });
+        }
+        return adapter.query(fen, c.signal);
+      };
+
+      const pCdb = runTask(this._chessDb);
+      const pSf = runTask(this._stockfishOnline);
+      pCdb.catch(() => {});
+      pSf.catch(() => {});
+
+      try {
+        // Prefer multi-move response (ChessDB) so Elo-based human variation has real candidates
+        const multiPromise = Promise.any([
+          pCdb.then(r => (r.moves.length >= 2 ? r : Promise.reject(new EngineError('SINGLE', 'single')))),
+          pSf.then(r => (r.moves.length >= 2 ? r : Promise.reject(new EngineError('SINGLE', 'single'))))
+        ]);
+        const cdbRes = await Promise.race([
+          multiPromise.catch(() => null),
+          pCdb.catch(() => null)
+        ]);
+        let result = (cdbRes && cdbRes.moves && cdbRes.moves.length >= 2) ? cdbRes : null;
+        if (!result) {
+          // Give ChessDB a short window to finish before falling back to single-move StockfishOnline
+          const singleSf = await pSf.catch(() => null);
+          result = (cdbRes && cdbRes.moves && cdbRes.moves.length) ? cdbRes : singleSf;
+        }
+        if (!result || !result.moves || !result.moves.length) {
+          throw new EngineError('API_FAILED', 'No valid moves from online engines');
+        }
+        abortAll();
+        this.connectionState = 'online';
+        this.lastSource = result.source;
+        this.lastDepth = result.depth || 12;
+        this.lastLatency = Date.now() - t0;
+        return result;
+      } catch (e) {
+        abortAll();
+        if (signal && signal.aborted) throw new DOMException('aborted', 'AbortError');
+        this.connectionState = 'error';
+        this.lastSource = 'API Error';
+        this.lastError = e.message || 'API request failed';
+        throw new EngineError('API_FAILED', this.lastError);
+      }
+    }
+
+    getStatusSummary() {
+      const lat = this.lastLatency ? ` • ${this.lastLatency}ms` : '';
+      return `${this.lastSource} • d${this.lastDepth}${lat}`;
+    }
+
+    getStateLabel() {
+      return { idle: 'Siap', connecting: 'Sinkron…', online: 'Online', error: 'Terputus' }[this.connectionState] || 'Online';
+    }
+  }
+
+  // =========================================================================
+  // 9. AnalysisManager — Human-like persona, complexity, pacing & strict filter
+  // =========================================================================
+  function winProb(cp) { return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * cp)) - 1); }
+  function formatCp(cp) {
+    if (Math.abs(cp) > 5000) return cp > 0 ? '+M' : '-M';
+    return (cp > 0 ? '+' : '') + (cp / 100).toFixed(1);
+  }
+  function sleepAbortable(ms, signal) {
+    if (ms <= 0) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      if (signal && signal.aborted) return reject(new DOMException('aborted', 'AbortError'));
+      const t = window.setTimeout(() => { if (signal) signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+      const onAbort = () => { window.clearTimeout(t); reject(new DOMException('aborted', 'AbortError')); };
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+  function createPersona(elo) {
+    const t = Math.max(0, Math.min(1, (elo - 400) / 2400));
+    const styles = ['aggressive', 'positional', 'tactical', 'balanced'];
+    const style = styles[Math.floor(Math.random() * styles.length)];
+    // Realistic human-like variance calibrated by Elo (including occasional slight slips around 1500–2100)
+    const blunderRate = Math.max(0.015, Math.pow(1 - t, 1.8) * 0.32);
+    const inaccuracyRate = Math.max(0.08, 0.16 + Math.pow(1 - t, 1.35) * 0.48);
+    return {
+      blunderRate,
+      inaccuracyRate,
+      style,
+      aggression: style === 'aggressive' ? 0.7 : (style === 'tactical' ? 0.8 : 0.3 + Math.random() * 0.3),
+      speed: 0.75 + Math.random() * 0.75 + t * 0.45,
+      variety: 0.4 + Math.random() * 0.45,
+      timeConsistency: 0.32 + Math.random() * 0.4
+    };
+  }
+  function isTacticalMove(uci, map) {
+    if (!uci || uci.length < 4 || !map) return false;
+    const to = (uci.charCodeAt(3) - 49) * 8 + (uci.charCodeAt(2) - 97);
+    return Boolean(map[to]) || uci.length >= 5;
+  }
+  function weightedPickByWin(candidates, variety) {
+    if (candidates.length === 1) return candidates[0];
+    const maxWin = candidates[0].win;
+    const weights = candidates.map(l => Math.exp(-(maxWin - l.win) / (2 + variety * 3)));
+    const total = weights.reduce((a, b) => a + b, 0);
+    let r = Math.random() * total;
+    for (let i = 0; i < candidates.length; i++) { r -= weights[i]; if (r <= 0) return candidates[i]; }
+    return candidates[0];
+  }
+  function computeComplexity(lines, map) {
+    let c = Math.min(1, lines.length / 20) * 0.25 + (Object.keys(map || {}).length / 32) * 0.15;
+    if (lines.length > 1) {
+      const wins = lines.slice(0, 5).map(l => (typeof l.win === 'number' ? l.win : winProb(l.cp || 0)));
+      c += Math.min(0.45, (Math.max(...wins) - Math.min(...wins)) / 12);
+    }
+    const tactics = lines.filter(l => isTacticalMove(l.move, map)).length;
+    return Math.min(1, c + Math.min(0.15, (tactics / Math.max(1, lines.length)) * 0.4));
+  }
+  function computeThinkTime(complexity, map, persona, recentTimes, clockSeconds = null) {
+    const pCount = Object.keys(map || {}).length;
+    const phaseMult = pCount > 26 ? 0.58 : (pCount > 10 ? 1.15 : 0.95);
+    const base = 1150 * persona.speed;
+    const recentAvg = recentTimes.length ? recentTimes.reduce((a, b) => a + b, 0) / recentTimes.length : base;
+    const pull = persona.timeConsistency * 0.35;
+    let target = (base * (1 + complexity * 2.2) * phaseMult) * (1 - pull) + recentAvg * pull;
+    target *= 0.68 + Math.random() * 0.64;
+    if (complexity < 0.28 && Math.random() < 0.14) target = 380 + Math.random() * 340;
+    if (complexity > 0.62 && Math.random() < 0.22) target *= 1.6 + Math.random() * 0.55;
+
+    // Clock-aware speed scaling so low time never causes flagging
+    let minMs = 350;
+    let maxMs = 7800;
+    if (clockSeconds !== null && Number.isFinite(clockSeconds)) {
+      if (clockSeconds <= 15) {
+        target *= 0.14;
+        minMs = 90;
+        maxMs = 340;
+      } else if (clockSeconds <= 35) {
+        target *= 0.30;
+        minMs = 140;
+        maxMs = 850;
+      } else if (clockSeconds <= 90) {
+        target *= 0.55;
+        minMs = 240;
+        maxMs = 2200;
+      } else if (clockSeconds <= 180) {
+        target *= 0.78;
+        maxMs = 4600;
+      }
+    }
+    return Math.max(minMs, Math.min(maxMs, Math.round(target)));
+  }
+
+  class AnalysisManager {
+    constructor(chessCore, engineManager, settingsManager, cleanupManager, errorHandler) {
+      this._core = chessCore;
+      this._engine = engineManager;
+      this._settings = settingsManager;
+      this._cleanup = cleanupManager;
+      this._errors = errorHandler;
+      this._cache = new Map();
+      this._cacheMax = 80;
+      this._token = 0;
+      this._activeController = null;
+      this._persona = createPersona(settingsManager.get().elo);
+      this._recentTimes = [];
+      this._retryCount = 0;
+      this._retryFen = null;
+      this._nextRetryAt = 0;
+      this._lastEngineLines = [];
+    }
+
+    getPersona() { return this._persona; }
+    getLastEngineLines() { return this._lastEngineLines; }
+
+    cancelActive() {
+      this._token++;
+      if (this._activeController) {
+        try { this._activeController.abort(); } catch (_) {}
+        this._cleanup.releaseAbortController(this._activeController);
+        this._activeController = null;
+      }
+    }
+
+    resetCache() {
+      this._cache.clear();
+      this._recentTimes = [];
+      this._lastEngineLines = [];
+      this._retryCount = 0;
+      this._retryFen = null;
+      this._nextRetryAt = 0;
+      this.cancelActive();
+    }
+
+    updatePersona(elo) { this._persona = createPersona(elo); }
+    canRetry(fen) { return this._retryFen !== fen || Date.now() >= this._nextRetryAt; }
+
+    _scheduleRetry(fen) {
+      this._retryCount++;
+      this._retryFen = fen;
+      const delay = Math.min(5000, 400 * Math.pow(2, Math.min(4, this._retryCount - 1))) + Math.random() * 250;
+      this._nextRetryAt = Date.now() + delay;
+      return delay;
+    }
+
+    _pickMove(lines, map) {
+      if (lines.length === 1) return lines[0];
+      lines.forEach(l => { if (typeof l.win !== 'number') l.win = winProb(l.cp || 0); });
+      const best = lines[0], p = this._persona;
+      // Occasional blunder / mistake scaled by Elo
+      if (Math.random() < p.blunderRate && lines.length >= 3) {
+        const pool = lines.slice(1, Math.min(6, lines.length));
+        const tactical = pool.filter(l => isTacticalMove(l.move, map));
+        const pick = (tactical.length && Math.random() < p.aggression + 0.15) ? tactical : pool;
+        return pick[Math.floor(Math.random() * pick.length)];
+      }
+      // Realistic inaccuracy (accepts slight CP drop for natural human Top-1% and ACPL)
+      if (Math.random() < p.inaccuracyRate && lines.length >= 2) {
+        const maxWinDrop = 4 + p.variety * 8;
+        const cands = lines.slice(1).filter(l => (best.win - l.win) <= maxWinDrop);
+        if (cands.length >= 1) return weightedPickByWin(cands, p.variety + 0.25);
+        return lines[1];
+      }
+      if (lines.length >= 2 && (best.win - lines[1].win) < 2.2 && Math.random() < p.variety * 0.55) {
+        return lines[1];
+      }
+      return best;
+    }
+
+    async analyze(fen, map, onStatus, clockSeconds = null) {
+      if (!this._core.isReady()) return { ok: false, reason: 'CHESSJS_NOT_READY', moves: [] };
+      const check = this._core.validateFen(fen);
+      if (!check.valid) return { ok: false, reason: 'INVALID_FEN', error: check.error, moves: [] };
+      const status = this._core.getGameStatus(fen);
+      if (status.gameOver) { this.cancelActive(); return { ok: true, gameOver: true, status, moves: [] }; }
+
+      this.cancelActive();
+      const myToken = this._token;
+      const controller = this._cleanup.createAbortController();
+      this._activeController = controller;
+      const cfg = this._settings.get();
+      const t0 = Date.now();
+
+      try {
+        let rawMoves = null;
+        if (this._cache.has(fen)) {
+          const cached = this._cache.get(fen);
+          const stillValid = this._core.filterLegalMoves(fen, cached.moves);
+          if (stillValid.length) {
+            this._engine.connectionState = 'online';
+            this._engine.lastSource = cached.source + ' (cache)';
+            this._engine.lastDepth = cached.depth;
+            this._engine.lastLatency = 0;
+            rawMoves = stillValid;
+          } else this._cache.delete(fen);
+        }
+
+        if (!rawMoves) {
+          if (onStatus && cfg.humanTiming) {
+            const isLowTime = clockSeconds !== null && clockSeconds <= 35;
+            const seeMsgs = isLowTime ? ['Cepat…', 'Gas…'] : ['Cek…', 'Lihat…', 'Amati…', 'Sebentar…'];
+            onStatus(seeMsgs[Math.floor(Math.random() * seeMsgs.length)]);
+            const preMs = isLowTime ? (30 + Math.random() * 70) : (260 + Math.random() * 480);
+            await sleepAbortable(preMs, controller.signal);
+          }
+          if (myToken !== this._token || this._cleanup.stopped) return { ok: false, stale: true, moves: [] };
+          if (onStatus) {
+            const thinkMsgs = ['Hitung…', 'Berpikir…', 'Analisis…'];
+            onStatus(thinkMsgs[Math.floor(Math.random() * thinkMsgs.length)]);
+          }
+          const res = await this._engine.query(fen, controller.signal);
+          if (myToken !== this._token || this._cleanup.stopped) return { ok: false, stale: true, moves: [] };
+          const legal = this._core.filterLegalMoves(fen, res.moves);
+          if (!legal.length) {
+            this._errors.capture('ILLEGAL_ENGINE_MOVES', 'All engine moves rejected by chess.js', { fen, raw: res.moves });
+            return { ok: false, reason: 'NO_LEGAL_MOVES', retryMs: this._scheduleRetry(fen), moves: [] };
+          }
+          rawMoves = legal;
+          if (this._cache.size >= this._cacheMax) this._cache.delete(this._cache.keys().next().value);
+          this._cache.set(fen, { moves: legal, source: res.source, depth: res.depth });
+        }
+
+        this._lastEngineLines = rawMoves.map(m => ({ ...m }));
+        this._retryCount = 0;
+        this._retryFen = null;
+        this._nextRetryAt = 0;
+
+        const picked = this._pickMove(rawMoves.map(m => ({ ...m })), map);
+        const ordered = [picked, ...rawMoves.filter(l => l.move !== picked.move).map(m => ({ ...m }))].slice(0, 3);
+        ordered.forEach(l => { l.win = winProb(l.cp || 0); l.pct = Math.round(l.win); l.cpLabel = formatCp(l.cp || 0); });
+
+        if (cfg.humanTiming) {
+          const targetMs = computeThinkTime(computeComplexity(ordered, map), map, this._persona, this._recentTimes, clockSeconds);
+          const waitMs = Math.max(0, targetMs - (Date.now() - t0));
+          if (waitMs > 0) await sleepAbortable(waitMs, controller.signal);
+          this._recentTimes.push(targetMs);
+          if (this._recentTimes.length > 5) this._recentTimes.shift();
+        }
+        if (myToken !== this._token || this._cleanup.stopped) return { ok: false, stale: true, moves: [] };
+        return { ok: true, status, moves: ordered };
+      } catch (e) {
+        if (e.name === 'AbortError' || myToken !== this._token) return { ok: false, stale: true, moves: [] };
+        this._errors.capture('ANALYSIS_FAILED', e, { fen });
+        return { ok: false, reason: e.code || 'API_FAILED', error: e.message, retryMs: this._scheduleRetry(fen), moves: [] };
+      } finally {
+        this._cleanup.releaseAbortController(controller);
+        if (this._activeController === controller) this._activeController = null;
+      }
+    }
+  }
+
+  // =========================================================================
+  // 10. OverlayUI — Profile Pill -> Morphing Popup (Main Stats + Settings Tab)
+  // =========================================================================
+  class OverlayUI {
+    constructor(boardDetector, settingsManager, engineManager, cleanupManager, errorHandler, callbacks) {
+      this._board = boardDetector;
+      this._settings = settingsManager;
+      this._engine = engineManager;
+      this._cleanup = cleanupManager;
+      this._errors = errorHandler;
+      this._cb = callbacks;
+
+      this._svg = null;
+      this._svgW = 0;
+      this._svgH = 0;
+      this._lastArrowKey = '';
+      this._lastPreviewKey = '';
+      this._moves = [];
+      this._popupOpen = false;
+      this._activeTab = 'stats'; // 'stats' | 'settings'
+      this._injectedBadgeEl = null;
+      this._dragState = null;
+
+      this._buildStyleNode();
+      this._buildPanel();
+      this._bindDragAndTap();
+      this._bindBoardSync();
+    }
+
+    _buildStyleNode() {
+      const style = document.createElement('style');
+      style.id = 'cv-v22-styles';
+      style.textContent = [
+        '@keyframes cvdraw{to{stroke-dashoffset:0}}',
+        '@keyframes cvfade{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:translateY(0)}}',
+        '@keyframes cvpop{from{opacity:0;transform:scale(.55)}to{opacity:1;transform:scale(1)}}',
+        '@keyframes cvpulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.82)}}',
+        '.cvchip{animation:cvfade .26s ease-out both;}',
+        '.cvhead{animation:cvpop .24s cubic-bezier(.34,1.56,.64,1) both;transform-box:fill-box;transform-origin:center;}',
+        '.cv-btn{transition:transform .12s ease,background .18s ease,box-shadow .18s ease,border-color .18s ease;}',
+        '.cv-btn:hover{filter:brightness(1.12);}',
+        '.cv-btn:active{transform:scale(.96);}',
+        '.cv-dot-pulse{animation:cvpulse 1.8s ease-in-out infinite;}',
+        '#cv-panel{transform-origin:top center;will-change:transform;}',
+        '#cv-pill{transition:opacity .2s ease,transform .24s cubic-bezier(.22,1,.36,1),border-color .22s ease,box-shadow .22s ease;}',
+        '#cv-popup{transform-origin:top center;transition:opacity .24s cubic-bezier(.22,1,.36,1),transform .28s cubic-bezier(.22,1,.36,1);}',
+        '#cv-popup.cv-open{opacity:1;transform:scale(1) translateY(0);pointer-events:auto;}',
+        '#cv-popup.cv-closed{opacity:0;transform:scale(.88) translateY(-10px);pointer-events:none;}',
+        '#cv-history-list::-webkit-scrollbar{width:4px;}',
+        '#cv-history-list::-webkit-scrollbar-thumb{background:rgba(168,85,247,.38);border-radius:999px;}',
+        '#cv-panel input[type=range]{height:5px;border-radius:999px;cursor:pointer;}',
+        '#cv-panel *{box-sizing:border-box;}'
+      ].join('\n');
+      document.head.appendChild(style);
+      this._cleanup.trackNode(style);
+    }
+
+    _buildPanel() {
+      const panel = document.createElement('div');
+      panel.id = 'cv-panel';
+      panel.style.cssText = 'position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:100000;display:flex;flex-direction:column;align-items:center;max-width:calc(100vw - 16px);touch-action:none;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;';
+
+      // Single profile pill (drag OR click to morph into popup!)
+      const pill = document.createElement('div');
+      pill.id = 'cv-pill';
+      pill.style.cssText = 'cursor:grab;display:flex;align-items:center;gap:9px;padding:6px 12px 6px 7px;border-radius:999px;background:linear-gradient(135deg,rgba(12,14,22,.92),rgba(28,32,48,.90));border:1.5px solid rgba(168,85,247,.55);box-shadow:0 10px 28px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.12),0 0 16px rgba(168,85,247,.25);backdrop-filter:blur(14px);color:#e2e8f0;user-select:none;max-width:100%;';
+      pill.innerHTML =
+        '<span id="cv-dot" class="cv-dot-pulse" style="width:7px;height:7px;border-radius:50%;background:#4ade80;box-shadow:0 0 8px #4ade80;flex-shrink:0;margin-left:3px;"></span>'
+        + '<div id="cv-avatar" style="width:28px;height:28px;border-radius:50%;overflow:hidden;background:#262d40;border:1.5px solid #a855f7;display:flex;align-items:center;justify-content:center;flex-shrink:0;"></div>'
+        + '<div style="display:flex;align-items:center;gap:6px;min-width:0;">'
+        + '<span id="cv-badge" style="display:none;padding:2px 5px;border-radius:4px;font:800 9.5px system-ui;letter-spacing:.4px;"></span>'
+        + '<span id="cv-username" style="font:700 12.5px system-ui;color:#f8fafc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:118px;">Player</span>'
+        + '<span id="cv-elo" style="font:700 11px system-ui;color:#d8b4fe;background:rgba(168,85,247,.18);padding:2px 7px;border-radius:999px;border:1px solid rgba(168,85,247,.38);">—</span>'
+        + '</div>'
+        + '<span id="cv-lvl-tag" style="font:700 9px system-ui;color:#e9d5ff;background:rgba(255,255,255,.08);padding:2px 7px;border-radius:999px;border:1px solid rgba(255,255,255,.12);letter-spacing:.5px;">AUTO</span>';
+
+      // Popup card (hidden initially, morphs smoothly when pill is clicked)
+      const popup = document.createElement('div');
+      popup.id = 'cv-popup';
+      popup.className = 'cv-closed';
+      popup.style.cssText = 'display:none;background:linear-gradient(165deg,rgba(11,13,20,.96),rgba(20,24,38,.96));border:1px solid rgba(168,85,247,.48);border-radius:18px;width:392px;max-width:calc(100vw - 16px);box-shadow:0 24px 60px rgba(0,0,0,.74),inset 0 1px 0 rgba(255,255,255,.09),0 0 28px rgba(168,85,247,.2);backdrop-filter:blur(18px);overflow:hidden;font:500 12px system-ui;color:#cfd6e3;user-select:none;';
+      popup.innerHTML =
+        // Header (draggable!) with Profile Mini + Gear Settings icon + Close
+        '<div id="cv-header" style="cursor:grab;display:flex;justify-content:space-between;align-items:center;padding:10px 12px;background:linear-gradient(90deg,rgba(168,85,247,.20),rgba(56,189,248,.06));border-bottom:1px solid rgba(255,255,255,.08);">'
+        + '<div style="display:flex;align-items:center;gap:8px;min-width:0;">'
+        + '<div id="cv-hdr-avatar" style="width:24px;height:24px;border-radius:50%;overflow:hidden;background:#262d40;border:1.5px solid #a855f7;display:flex;align-items:center;justify-content:center;flex-shrink:0;"></div>'
+        + '<span id="cv-hdr-name" style="font:700 12px system-ui;color:#f8fafc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:110px;">Player</span>'
+        + '<span id="cv-hdr-elo" style="font:700 10px system-ui;color:#d8b4fe;background:rgba(168,85,247,.16);padding:1px 6px;border-radius:999px;">—</span>'
+        + '<span id="cv-conn-pill" style="font:700 9px system-ui;color:#4ade80;background:rgba(74,222,128,.14);border:1px solid rgba(74,222,128,.35);padding:1px 6px;border-radius:999px;">API</span>'
+        + '</div>'
+        + '<div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">'
+        + '<button id="cv-settings-toggle" class="cv-btn" type="button" title="Pengaturan" style="cursor:pointer;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.06);color:#e2e8f0;width:26px;height:26px;border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:13px;">⚙</button>'
+        + '<button id="cv-close" class="cv-btn" type="button" title="Tutup" style="cursor:pointer;border:1px solid rgba(255,255,255,.10);background:rgba(255,255,255,.06);color:#cbd5e1;font-size:16px;line-height:1;width:26px;height:26px;border-radius:8px;display:flex;align-items:center;justify-content:center;">×</button>'
+        + '</div></div>'
+
+        // ===== VIEW 1: MAIN STATS (Mini Board, Move History, Human Check 1-100, Top Moves) =====
+        + '<div id="cv-view-stats" style="display:flex;flex-direction:column;gap:11px;padding:13px;">'
+        + '<div style="display:flex;gap:12px;align-items:stretch;flex-wrap:wrap;justify-content:center;">'
+        + '<div style="display:flex;flex-direction:column;gap:6px;flex-shrink:0;">'
+        + '<div id="cv-preview"></div>'
+        + '<div id="cv-persona-pill" style="text-align:center;font:700 9.5px system-ui;color:#c4b5fd;background:rgba(168,85,247,.12);border:1px solid rgba(168,85,247,.26);border-radius:7px;padding:3px 6px;">Gaya: Seimbang</div>'
+        + '</div>'
+        + '<div style="flex:1;min-width:170px;display:flex;flex-direction:column;gap:8px;">'
+        // Status box
+        + '<div style="background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.07);border-radius:10px;padding:7px 10px;">'
+        + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:2px;">'
+        + '<span style="font-size:8.5px;color:#94a3b8;letter-spacing:.6px;font-weight:700;">STATUS</span>'
+        + '<span id="cv-engine-info" style="font-size:8.5px;color:#94a3b8;">ChessDB + SF</span>'
+        + '</div>'
+        + '<div id="cv-popup-status" style="font-weight:700;color:#4ade80;font-size:12.5px;">Aktif</div>'
+        + '</div>'
+        // Top 3 engine moves
+        + '<div id="cv-top-moves" style="display:flex;flex-direction:column;gap:4px;"></div>'
+        // Move History box
+        + '<div style="flex:1;display:flex;flex-direction:column;background:rgba(0,0,0,.22);border:1px solid rgba(255,255,255,.07);border-radius:10px;padding:7px 9px;min-height:76px;max-height:112px;">'
+        + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">'
+        + '<span style="font-size:8.5px;color:#94a3b8;font-weight:700;letter-spacing:.6px;">HISTORY GERAKAN</span>'
+        + '<span id="cv-history-count" style="font-size:8.5px;color:#64748b;">0 ply</span>'
+        + '</div>'
+        + '<div id="cv-history-list" style="overflow-y:auto;font:600 10.5px ui-monospace,monospace;color:#cbd5e1;display:flex;flex-direction:column;gap:2px;">'
+        + '<span style="color:#64748b;font-family:system-ui;font-size:10px;">Belum ada langkah tercatat</span>'
+        + '</div></div>'
+        + '</div></div>'
+
+        // Human Check Card (1–100)
+        + '<div style="background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.08);border-radius:11px;padding:9px 11px;">'
+        + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">'
+        + '<div>'
+        + '<div style="font:800 9.5px system-ui;color:#e2e8f0;letter-spacing:.6px;">HUMAN CHECK <span style="color:#64748b;font-weight:600;">(estimasi lokal)</span></div>'
+        + '<div id="cv-hc-label" style="font:600 10px system-ui;color:#94a3b8;margin-top:1px;">Belum ada data</div>'
+        + '</div>'
+        + '<div style="display:flex;align-items:baseline;gap:2px;">'
+        + '<span id="cv-hc-score" style="font:800 22px system-ui;color:#94a3b8;line-height:1;">—</span>'
+        + '<span style="font:700 10px system-ui;color:#64748b;">/100</span>'
+        + '</div></div>'
+        + '<div style="width:100%;height:6px;background:rgba(255,255,255,.08);border-radius:999px;overflow:hidden;margin-bottom:6px;">'
+        + '<div id="cv-hc-bar" style="width:0%;height:100%;background:#4ade80;border-radius:999px;transition:width .35s ease,background .25s ease;"></div>'
+        + '</div>'
+        + '<div id="cv-hc-metrics" style="display:flex;justify-content:space-between;font:600 9.5px system-ui;color:#94a3b8;">'
+        + '<span>Top-1: —</span><span>ACPL: —</span><span>Ritme: —</span>'
+        + '</div>'
+        + '</div>'
+        + '</div>'
+
+        // ===== VIEW 2: SETTINGS (Elo, Title Badge, Opacity, Thickness, Arrow Colors, Human Timing) =====
+        + '<div id="cv-view-settings" style="display:none;flex-direction:column;gap:11px;padding:13px;">'
+        + '<div>'
+        + '<div style="font-size:9px;color:#94a3b8;margin-bottom:5px;letter-spacing:.6px;font-weight:700;">STRENGTH / ELO</div>'
+        + '<button class="cv-auto-elo cv-btn" type="button" style="width:100%;margin-bottom:5px;cursor:pointer;border:none;border-radius:8px;padding:7px 10px;font:700 11px system-ui;text-align:left;display:flex;justify-content:space-between;align-items:center;">'
+        + '<span>Auto (Detected)</span><span id="cv-auto-elo-val" style="font-size:10px;opacity:.85;">—</span></button>'
+        + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;">'
+        + LEVELS.map((l, i) =>
+            `<button class="cv-level cv-btn" type="button" data-i="${i}" title="${l.desc}" style="cursor:pointer;border:none;border-radius:8px;padding:6px 10px;font:700 11px system-ui;text-align:left;display:flex;justify-content:space-between;align-items:center;">`
+            + `<span>${l.name}</span><span style="font-size:9px;opacity:.68;">${l.elo}</span></button>`
+          ).join('')
+        + '</div></div>'
+
+        + '<div>'
+        + '<div style="font-size:9px;color:#94a3b8;margin-bottom:5px;letter-spacing:.6px;font-weight:700;">TITLE BADGE</div>'
+        + '<div style="display:flex;flex-wrap:wrap;gap:4px;">'
+        + BADGES.map(b => `<button class="cv-badge-btn cv-btn" type="button" data-badge="${b}" style="cursor:pointer;border:none;border-radius:6px;padding:4px 7px;font:700 10px system-ui;">${b}</button>`).join('')
+        + '</div></div>'
+
+        + '<div style="background:rgba(0,0,0,.2);border:1px solid rgba(255,255,255,.07);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:8px;">'
+        + '<div style="display:flex;align-items:center;gap:8px;"><span style="font-size:10px;color:#94a3b8;width:72px;">Opacity</span><input id="cv-opacity" type="range" min="0.25" max="1" step="0.05" value="0.92" style="flex:1;accent-color:#a855f7;"><span id="cv-opacity-val" style="font-size:10px;color:#cbd5e1;width:32px;text-align:right;">92%</span></div>'
+        + '<div style="display:flex;align-items:center;gap:8px;"><span style="font-size:10px;color:#94a3b8;width:72px;">Ketebalan</span><input id="cv-thick" type="range" min="0.5" max="2" step="0.1" value="1" style="flex:1;accent-color:#a855f7;"><span id="cv-thick-val" style="font-size:10px;color:#cbd5e1;width:32px;text-align:right;">1.0×</span></div>'
+        + '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">'
+        + '<div style="display:flex;gap:6px;align-items:center;">'
+        + '<span style="font-size:10px;color:#94a3b8;width:72px;">Warna panah</span>'
+        + '<input id="cv-c1" type="color" value="#38bdf8" style="width:26px;height:22px;border:1px solid rgba(255,255,255,.18);border-radius:5px;background:transparent;cursor:pointer;padding:1px;">'
+        + '<input id="cv-c2" type="color" value="#fbbf24" style="width:26px;height:22px;border:1px solid rgba(255,255,255,.18);border-radius:5px;background:transparent;cursor:pointer;padding:1px;">'
+        + '<input id="cv-c3" type="color" value="#f87171" style="width:26px;height:22px;border:1px solid rgba(255,255,255,.18);border-radius:5px;background:transparent;cursor:pointer;padding:1px;">'
+        + '</div>'
+        + '<button id="cv-human-btn" class="cv-btn" type="button" style="cursor:pointer;border:none;border-radius:999px;padding:4px 9px;font:700 9.5px system-ui;">Human: ON</button>'
+        + '</div></div>'
+        + '</div>'
+
+        // Shared Action Footer
+        + '<div style="padding:9px 13px;border-top:1px solid rgba(255,255,255,.07);display:flex;background:rgba(0,0,0,.28);">'
+        + '<button id="cv-exit" class="cv-btn" type="button" style="width:100%;cursor:pointer;border:none;border-radius:9px;padding:8px 10px;font:700 11px system-ui;letter-spacing:.6px;background:linear-gradient(135deg,#ef4444,#991b1b);color:#fff;box-shadow:0 4px 12px rgba(239,68,68,.28);">KELUAR</button>'
+        + '</div>';
+
+      panel.appendChild(pill);
+      panel.appendChild(popup);
+      document.body.appendChild(panel);
+      this._cleanup.trackNode(panel);
+
+      this._panel = panel;
+      this._pill = pill;
+      this._popup = popup;
+      this._header = popup.querySelector('#cv-header');
+
+      this._bindControls();
+    }
+
+    _bindControls() {
+      const add = (el, ev, fn) => this._cleanup.addListener(el, ev, fn);
+
+      add(this._popup, 'click', (e) => e.stopPropagation());
+      add(this._popup.querySelector('#cv-close'), 'click', () => this.closePopup());
+      add(this._popup.querySelector('#cv-exit'), 'click', () => this._cb.onExit());
+      add(this._popup.querySelector('#cv-settings-toggle'), 'click', () => {
+        this._setTab(this._activeTab === 'stats' ? 'settings' : 'stats');
+      });
+
+      add(this._popup.querySelector('#cv-human-btn'), 'click', () => {
+        this._settings.update({ humanTiming: !this._settings.get().humanTiming });
+        this.updateHumanButton();
+      });
+
+      add(this._popup.querySelector('#cv-opacity'), 'input', (e) => {
+        this._settings.update({ overlayOpacity: parseFloat(e.target.value) });
+        const lbl = this._popup.querySelector('#cv-opacity-val');
+        if (lbl) lbl.textContent = Math.round(this._settings.get().overlayOpacity * 100) + '%';
+        this._lastArrowKey = '';
+        this.drawArrows(false);
+      });
+
+      add(this._popup.querySelector('#cv-thick'), 'input', (e) => {
+        this._settings.update({ arrowThickness: parseFloat(e.target.value) });
+        const lbl = this._popup.querySelector('#cv-thick-val');
+        if (lbl) lbl.textContent = this._settings.get().arrowThickness.toFixed(1) + '×';
+        this._lastArrowKey = '';
+        this.drawArrows(false);
+      });
+
+      ['#cv-c1', '#cv-c2', '#cv-c3'].forEach((sel, idx) => {
+        add(this._popup.querySelector(sel), 'input', (e) => {
+          const colors = this._settings.get().arrowColors;
+          colors[idx] = e.target.value;
+          this._settings.update({ arrowColors: colors });
+          this._lastArrowKey = '';
+          this.drawArrows(false);
+        });
+      });
+
+      this._popup.querySelectorAll('.cv-level').forEach(btn => {
+        add(btn, 'click', () => {
+          const i = parseInt(btn.dataset.i, 10);
+          this._settings.update({ levelIdx: i, elo: LEVELS[i].elo, autoElo: false });
+          this.updateLevelButtons();
+          this._cb.onLevelChange(LEVELS[i].elo);
+        });
+      });
+
+      add(this._popup.querySelector('.cv-auto-elo'), 'click', () => {
+        const detected = this._board.detectProfile().elo;
+        const patch = { autoElo: true };
+        if (detected) patch.elo = detected;
+        this._settings.update(patch);
+        this.updateLevelButtons();
+        this._cb.onLevelChange(this._settings.get().elo);
+      });
+
+      this._popup.querySelectorAll('.cv-badge-btn').forEach(btn => {
+        add(btn, 'click', () => {
+          this._settings.update({ badgeChoice: btn.dataset.badge });
+          this.updateBadgeButtons();
+          this.updateProfile(this._board.detectProfile());
+        });
+      });
+
+      add(document, 'click', (e) => {
+        if (this._popupOpen && !this._panel.contains(e.target)) this.closePopup();
+      });
+    }
+
+    _setTab(tab) {
+      this._activeTab = tab;
+      const vStats = this._popup.querySelector('#cv-view-stats');
+      const vSet = this._popup.querySelector('#cv-view-settings');
+      const btn = this._popup.querySelector('#cv-settings-toggle');
+      if (vStats) vStats.style.display = tab === 'stats' ? 'flex' : 'none';
+      if (vSet) vSet.style.display = tab === 'settings' ? 'flex' : 'none';
+      if (btn) {
+        btn.style.background = tab === 'settings' ? 'rgba(168,85,247,.28)' : 'rgba(255,255,255,.06)';
+        btn.style.borderColor = tab === 'settings' ? 'rgba(168,85,247,.6)' : 'rgba(255,255,255,.12)';
+        btn.style.color = tab === 'settings' ? '#e9d5ff' : '#e2e8f0';
+      }
+    }
+
+    _bindDragAndTap() {
+      let dragRaf = 0;
+      let targetX = 0;
+      let targetY = 0;
+
+      const applyTransform = () => {
+        dragRaf = 0;
+        this._panel.style.transform = `translate3d(${targetX}px, ${targetY}px, 0)`;
+      };
+
+      const attachHandle = (handle, isPill) => {
+        const onDown = (e) => {
+          if (e.target.closest('button,input')) return;
+          e.preventDefault();
+          const pr = this._panel.getBoundingClientRect();
+          // Anchor top-left once on first drag so subsequent moves use GPU translate3d only
+          if (this._panel.style.left !== '0px' || this._panel.style.top !== '0px') {
+            this._panel.style.left = '0px';
+            this._panel.style.top = '0px';
+            this._panel.style.transform = `translate3d(${pr.left}px, ${pr.top}px, 0)`;
+          }
+          targetX = pr.left;
+          targetY = pr.top;
+          this._dragState = {
+            handle,
+            isPill,
+            startX: e.clientX,
+            startY: e.clientY,
+            baseX: pr.left,
+            baseY: pr.top,
+            w: pr.width,
+            moved: false
+          };
+          handle.style.cursor = 'grabbing';
+          // Temporarily disable blur during drag for silky-smooth 60fps mobile rendering
+          if (this._popupOpen) this._popup.style.backdropFilter = 'none';
+          try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+        };
+
+        const onMove = (e) => {
+          if (!this._dragState || this._dragState.handle !== handle) return;
+          const dx = e.clientX - this._dragState.startX;
+          const dy = e.clientY - this._dragState.startY;
+          if (Math.hypot(dx, dy) > 6) this._dragState.moved = true;
+          targetX = Math.max(4, Math.min(window.innerWidth - this._dragState.w - 4, this._dragState.baseX + dx));
+          targetY = Math.max(4, Math.min(window.innerHeight - 48, this._dragState.baseY + dy));
+          if (!dragRaf) dragRaf = this._cleanup.requestAnimationFrame(applyTransform);
+        };
+
+        const finishDrag = (allowTap) => {
+          if (!this._dragState || this._dragState.handle !== handle) return;
+          const wasTap = allowTap && isPill && !this._dragState.moved;
+          this._dragState = null;
+          handle.style.cursor = 'grab';
+          if (this._popupOpen) this._popup.style.backdropFilter = 'blur(18px)';
+          if (wasTap) this.openPopup();
+        };
+
+        this._cleanup.addListener(handle, 'pointerdown', onDown);
+        this._cleanup.addListener(handle, 'pointermove', onMove, { passive: true });
+        this._cleanup.addListener(handle, 'pointerup', () => finishDrag(true));
+        this._cleanup.addListener(handle, 'pointercancel', () => finishDrag(false));
+      };
+
+      attachHandle(this._pill, true);
+      attachHandle(this._header, false);
+    }
+
+    _bindBoardSync() {
+      let pending = false;
+      const scheduleSync = () => {
+        if (pending || this._cleanup.stopped) return;
+        pending = true;
+        this._cleanup.requestAnimationFrame(() => { pending = false; this.syncSvgRect(); });
+      };
+      this._cleanup.addListener(window, 'scroll', scheduleSync, { capture: true, passive: true });
+      this._cleanup.addListener(window, 'resize', scheduleSync, { passive: true });
+      this._cleanup.addListener(window, 'touchmove', scheduleSync, { passive: true });
+      if (window.visualViewport) {
+        this._cleanup.addListener(window.visualViewport, 'resize', scheduleSync);
+        this._cleanup.addListener(window.visualViewport, 'scroll', scheduleSync);
+      }
+      const bd = this._board.getBoard();
+      if (bd && typeof window.ResizeObserver === 'function') {
+        try {
+          const ro = new window.ResizeObserver(scheduleSync);
+          ro.observe(bd);
+          this._cleanup.trackObserver(ro);
+        } catch (e) { this._errors.capture('RESIZE_OBSERVER', e); }
+      }
+    }
+
+    syncSvgRect() {
+      const rect = this._board.getBoardRect();
+      if (!rect || !this._svg) return;
+      this._svg.style.left = rect.left + 'px';
+      this._svg.style.top = rect.top + 'px';
+      if (Math.abs(rect.width - this._svgW) > 1 || Math.abs(rect.height - this._svgH) > 1) {
+        this._svgW = rect.width;
+        this._svgH = rect.height;
+        this._svg.setAttribute('width', rect.width);
+        this._svg.setAttribute('height', rect.height);
+        this._svg.setAttribute('viewBox', `0 0 ${rect.width} ${rect.height}`);
+        this._lastArrowKey = '';
+        this.drawArrows(false);
+      }
+    }
+
+    setMoves(moves, animate = true) {
+      this._moves = Array.isArray(moves) ? moves.slice(0, 3) : [];
+      this.drawArrows(animate);
+      this.updateTopMovesList();
+    }
+
+    clearArrows() {
+      this._moves = [];
+      this._lastArrowKey = '';
+      this.updateTopMovesList();
+      if (this._svg) {
+        this._svg.style.opacity = '0';
+        this._cleanup.setTimeout(() => { if (!this._moves.length && this._svg) this._svg.innerHTML = ''; }, 220);
+      }
+    }
+
+    updateMoveHistory(history) {
+      const listEl = this._popup.querySelector('#cv-history-list');
+      const countEl = this._popup.querySelector('#cv-history-count');
+      if (countEl) countEl.textContent = `${history.length} ply`;
+      if (!listEl) return;
+      if (!history.length) {
+        listEl.innerHTML = '<span style="color:#64748b;font-family:system-ui;font-size:10px;">Belum ada langkah tercatat</span>';
+        return;
+      }
+      const rows = [];
+      for (let i = 0; i < history.length; i += 2) {
+        const num = Math.floor(i / 2) + 1;
+        const w = history[i];
+        const b = history[i + 1];
+        rows.push(
+          `<div style="display:grid;grid-template-columns:22px 1fr 1fr;gap:4px;padding:1px 3px;border-radius:4px;background:${i + 2 >= history.length ? 'rgba(168,85,247,.12)' : 'transparent'};">`
+          + `<span style="color:#64748b;">${num}.</span>`
+          + `<span style="color:#f8fafc;">${w ? (w.san || w.uci) : ''}</span>`
+          + `<span style="color:#cbd5e1;">${b ? (b.san || b.uci) : ''}</span>`
+          + '</div>'
+        );
+      }
+      listEl.innerHTML = rows.join('');
+      listEl.scrollTop = listEl.scrollHeight;
+    }
+
+    updateHumanCheck(summary) {
+      const scoreEl = this._popup.querySelector('#cv-hc-score');
+      const labelEl = this._popup.querySelector('#cv-hc-label');
+      const barEl = this._popup.querySelector('#cv-hc-bar');
+      const metricsEl = this._popup.querySelector('#cv-hc-metrics');
+      if (!summary) return;
+      if (scoreEl) {
+        scoreEl.textContent = summary.score !== null ? String(summary.score) : '—';
+        scoreEl.style.color = summary.color;
+      }
+      if (labelEl) {
+        labelEl.textContent = `${summary.label}${summary.samples ? ` • ${summary.samples} langkah (${summary.confidence})` : ''}`;
+        labelEl.style.color = summary.color;
+      }
+      if (barEl) {
+        barEl.style.width = summary.score !== null ? `${summary.score}%` : '0%';
+        barEl.style.background = summary.color;
+      }
+      if (metricsEl) {
+        const t1 = summary.top1Pct !== null ? `${summary.top1Pct}%` : '—';
+        const acpl = summary.acpl !== null ? `${summary.acpl} cp` : '—';
+        const cv = summary.timeCv !== null ? `${Math.round(summary.timeCv * 100)}%` : '—';
+        const t3 = summary.top3Pct !== null ? `${summary.top3Pct}%` : '—';
+        metricsEl.innerHTML = `<span>T1: ${t1}</span><span>T3: ${t3}</span><span>ACPL: ${acpl}</span><span>CV: ${cv}</span>`;
+      }
+    }
+
+    updateTopMovesList() {
+      const container = this._popup.querySelector('#cv-top-moves');
+      if (!container) return;
+      const colors = this._settings.get().arrowColors;
+      if (!this._moves.length) { container.innerHTML = ''; return; }
+      container.innerHTML = this._moves.map((m, i) => {
+        const col = colors[i] || '#38bdf8';
+        const pct = typeof m.pct === 'number' ? m.pct : Math.round(winProb(m.cp || 0));
+        const cpLabel = m.cpLabel || formatCp(m.cp || 0);
+        return `<div style="display:flex;align-items:center;justify-content:space-between;padding:4px 8px;border-radius:7px;background:rgba(255,255,255,.04);border-left:3px solid ${col};">`
+          + `<span style="font:800 11px ui-monospace,monospace;color:#f1f5f9;">${m.move.toUpperCase()}</span>`
+          + `<span style="font:700 10px system-ui;color:${col};">${pct}% <span style="color:#94a3b8;font-weight:600;">(${cpLabel})</span></span>`
+          + '</div>';
+      }).join('');
+    }
+
+    updatePersona(persona) {
+      const el = this._popup.querySelector('#cv-persona-pill');
+      if (!el || !persona) return;
+      el.textContent = `Gaya: ${PERSONA_LABELS[persona.style] || persona.style}`;
+    }
+
+    updateHumanButton() {
+      const btn = this._popup.querySelector('#cv-human-btn');
+      if (!btn) return;
+      const on = this._settings.get().humanTiming;
+      btn.textContent = on ? 'Human: ON' : 'Human: OFF';
+      btn.style.background = on ? 'rgba(74,222,128,.16)' : 'rgba(255,255,255,.08)';
+      btn.style.color = on ? '#4ade80' : '#94a3b8';
+      btn.style.border = on ? '1px solid rgba(74,222,128,.38)' : '1px solid rgba(255,255,255,.15)';
+    }
+
+    drawArrows(animate) {
+      const rect = this._board.getBoardRect();
+      if (!rect) return;
+      if (!this._moves.length) { this.clearArrows(); return; }
+      const cfg = this._settings.get();
+      const flip = this._board.isFlipped();
+      const key = `${this._moves.map(m => m.move).join(',')}|${flip ? 1 : 0}|${Math.round(rect.width)}|${cfg.overlayOpacity}|${cfg.arrowThickness}|${cfg.arrowColors.join(',')}`;
+      if (!animate && key === this._lastArrowKey && this._svg && this._svg.innerHTML) return;
+      this._lastArrowKey = key;
+
+      if (!this._svg) {
+        this._svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        this._svg.style.cssText = 'position:fixed;pointer-events:none;z-index:99999;transition:opacity .22s ease;overflow:visible';
+        document.body.appendChild(this._svg);
+        this._cleanup.trackNode(this._svg);
+      }
+      const svg = this._svg;
+      this._svgW = rect.width;
+      this._svgH = rect.height;
+      svg.setAttribute('width', rect.width);
+      svg.setAttribute('height', rect.height);
+      svg.style.left = rect.left + 'px';
+      svg.style.top = rect.top + 'px';
+      svg.setAttribute('viewBox', `0 0 ${rect.width} ${rect.height}`);
+
+      const cell = rect.width / 8;
+      const xy = (sq) => {
+        let f = sq.charCodeAt(0) - 97, r = sq.charCodeAt(1) - 49;
+        if (flip) { f = 7 - f; r = 7 - r; }
+        return [(f + 0.5) * cell, (7 - r + 0.5) * cell];
+      };
+      const pieceMap = this._board.readPieces().map;
+      const lighten = (hex, amt) => {
+        const h = hex.replace('#', '');
+        return `rgb(${Math.min(255, parseInt(h.slice(0, 2), 16) + amt)},${Math.min(255, parseInt(h.slice(2, 4), 16) + amt)},${Math.min(255, parseInt(h.slice(4, 6), 16) + amt)})`;
+      };
+      const moves = this._moves.map((l, i) => {
+        const mv = l.move;
+        if (!mv || mv.length < 4) return null;
+        const a = xy(mv.slice(0, 2)), b = xy(mv.slice(2, 4));
+        const df = Math.abs(mv.charCodeAt(2) - mv.charCodeAt(0));
+        const dr = Math.abs(mv.charCodeAt(3) - mv.charCodeAt(1));
+        const knight = (df === 1 && dr === 2) || (df === 2 && dr === 1);
+        const toSq = (mv.charCodeAt(3) - 49) * 8 + (mv.charCodeAt(2) - 97);
+        return { i, mv, a, b, knight, isCapture: Boolean(pieceMap[toSq]), col: cfg.arrowColors[i] || '#38bdf8', data: l, df, dr };
+      }).filter(Boolean);
+
+      let defs = '';
+      moves.forEach(m => {
+        defs += `<linearGradient id="cvg${m.i}" gradientUnits="userSpaceOnUse" x1="${m.a[0]}" y1="${m.a[1]}" x2="${m.b[0]}" y2="${m.b[1]}">`
+          + `<stop offset="0%" stop-color="${lighten(m.col, 48)}" stop-opacity="0.56"/>`
+          + `<stop offset="55%" stop-color="${m.col}" stop-opacity="0.88"/>`
+          + `<stop offset="100%" stop-color="${m.col}" stop-opacity="0.97"/></linearGradient>`;
+      });
+
+      let html = `<defs>${defs}</defs><g opacity="${cfg.overlayOpacity}">`;
+      moves.forEach(m => {
+        const isBest = m.i === 0;
+        const sw = (isBest ? cell * 0.175 : cell * 0.135) * cfg.arrowThickness;
+        const headLen = cell * (isBest ? 0.40 : 0.34) * Math.sqrt(cfg.arrowThickness);
+        const headHalfW = cell * (isBest ? 0.22 : 0.19) * Math.sqrt(cfg.arrowThickness);
+        const delay = (m.i * 0.10).toFixed(2);
+        if (m.isCapture) {
+          const cCls = animate ? ` class="cvchip" style="animation-delay:${(m.i * 0.10 + 0.38).toFixed(2)}s"` : '';
+          html += `<circle cx="${m.b[0]}" cy="${m.b[1]}" r="${cell * 0.43}" fill="none" stroke="${m.col}" stroke-width="${cell * 0.075 * cfg.arrowThickness}" stroke-opacity="0.72"${cCls}/>`;
+        }
+        const pts = m.knight ? [m.a, (m.df === 1 ? [m.a[0], m.b[1]] : [m.b[0], m.a[1]]), m.b] : [m.a, m.b];
+        const pPrev = pts[pts.length - 2], pEnd = pts[pts.length - 1];
+        const dx = pEnd[0] - pPrev[0], dy = pEnd[1] - pPrev[1];
+        const lastLen = Math.hypot(dx, dy) || 1;
+        const ux = dx / lastLen, uy = dy / lastLen, px = -uy, py = ux;
+        const shaftEnd = [pEnd[0] - ux * headLen * 0.68, pEnd[1] - uy * headLen * 0.68];
+        let d;
+        if (m.knight) {
+          const r = Math.min(cell * 0.22, lastLen * 0.4), corner = pts[1], prev = pts[0];
+          const d1x = corner[0] - prev[0], d1y = corner[1] - prev[1], l1 = Math.hypot(d1x, d1y) || 1;
+          d = `M ${prev[0].toFixed(2)} ${prev[1].toFixed(2)} L ${(corner[0] - (d1x / l1) * r).toFixed(2)} ${(corner[1] - (d1y / l1) * r).toFixed(2)} Q ${corner[0].toFixed(2)} ${corner[1].toFixed(2)} ${(corner[0] + ux * r).toFixed(2)} ${(corner[1] + uy * r).toFixed(2)} L ${shaftEnd[0].toFixed(2)} ${shaftEnd[1].toFixed(2)}`;
+        } else {
+          d = `M ${pts[0][0].toFixed(2)} ${pts[0][1].toFixed(2)} L ${shaftEnd[0].toFixed(2)} ${shaftEnd[1].toFixed(2)}`;
+        }
+        let pathLen = 0;
+        for (let k = 1; k < pts.length; k++) pathLen += Math.hypot(pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1]);
+        pathLen = Math.max(20, pathLen - headLen * 0.6);
+        const animStyle = animate ? `stroke-dasharray:${pathLen};stroke-dashoffset:${pathLen};animation:cvdraw .42s cubic-bezier(.22,1,.36,1) forwards;animation-delay:${delay}s;` : '';
+        html += `<path d="${d}" fill="none" stroke="url(#cvg${m.i})" stroke-width="${sw.toFixed(2)}" stroke-linecap="round" stroke-linejoin="round" style="${animStyle}"/>`;
+
+        const baseCenter = [pEnd[0] - ux * headLen, pEnd[1] - uy * headLen];
+        const notch = [pEnd[0] - ux * headLen * 0.72, pEnd[1] - uy * headLen * 0.72];
+        const headD = `M ${pEnd[0].toFixed(2)} ${pEnd[1].toFixed(2)} L ${(baseCenter[0] + px * headHalfW).toFixed(2)} ${(baseCenter[1] + py * headHalfW).toFixed(2)} L ${notch[0].toFixed(2)} ${notch[1].toFixed(2)} L ${(baseCenter[0] - px * headHalfW).toFixed(2)} ${(baseCenter[1] - py * headHalfW).toFixed(2)} Z`;
+        const headCls = animate ? ` class="cvhead" style="animation-delay:${(m.i * 0.10 + 0.3).toFixed(2)}s"` : '';
+        html += `<path d="${headD}" fill="${m.col}" stroke="${m.col}" stroke-width="${(cell * 0.025).toFixed(2)}" stroke-linejoin="round"${headCls}/>`;
+
+        let bx = m.knight ? (m.a[0] + (pts[1][0] - m.a[0]) * 0.55) : (m.a[0] + (m.b[0] - m.a[0]) * 0.42);
+        let by = m.knight ? (m.a[1] + (pts[1][1] - m.a[1]) * 0.55) : (m.a[1] + (m.b[1] - m.a[1]) * 0.42);
+        const side = m.i % 2 === 0 ? 1 : -1;
+        bx = Math.max(cell * 0.42, Math.min(rect.width - cell * 0.42, bx - uy * side * cell * 0.46));
+        by = Math.max(cell * 0.42, Math.min(rect.height - cell * 0.42, by + ux * side * cell * 0.46));
+        const pct = typeof m.data.pct === 'number' ? m.data.pct : Math.round(winProb(m.data.cp || 0));
+        const chipW = cell * (isBest ? 0.62 : 0.52), chipH = cell * 0.31;
+        const chipCls = animate ? ` class="cvchip" style="animation-delay:${(m.i * 0.10 + 0.4).toFixed(2)}s"` : '';
+        html += `<g${chipCls}><rect x="${(bx - chipW / 2).toFixed(2)}" y="${(by - chipH / 2).toFixed(2)}" width="${chipW.toFixed(2)}" height="${chipH.toFixed(2)}" rx="${(chipH * 0.32).toFixed(2)}" fill="rgba(14,17,26,0.9)" stroke="${m.col}" stroke-width="1.1" stroke-opacity="0.88"/>`
+          + `<text x="${bx.toFixed(2)}" y="${by.toFixed(2)}" text-anchor="middle" dominant-baseline="central" font-family="system-ui,-apple-system,sans-serif" font-weight="800" font-size="${(cell * 0.185).toFixed(2)}" fill="${lighten(m.col, 35)}">${pct}%</text></g>`;
+      });
+      html += '</g>';
+      svg.innerHTML = html;
+      svg.style.opacity = animate ? '0' : '1';
+      if (animate) this._cleanup.requestAnimationFrame(() => { if (this._svg) this._svg.style.opacity = '1'; });
+    }
+
+    updatePreview(placement, map, force = false) {
+      if (!this._popupOpen && !force) return;
+      const flip = this._board.isFlipped();
+      const key = `${placement}|${flip ? 1 : 0}`;
+      if (!force && key === this._lastPreviewKey) return;
+      this._lastPreviewKey = key;
+      const pv = this._popup.querySelector('#cv-preview');
+      if (!pv) return;
+      const colors = this._board.sampleBoardColors();
+      const size = 142, cell = size / 8;
+      const sym = { K: '♚', Q: '♛', R: '♜', B: '♝', N: '♞', P: '♟', k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟' };
+      let h = `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" style="border-radius:10px;overflow:hidden;display:block;box-shadow:0 4px 14px rgba(0,0,0,.45),inset 0 0 0 1px rgba(255,255,255,.08)">`;
+      for (let vr = 0; vr < 8; vr++) for (let vf = 0; vf < 8; vf++) {
+        h += `<rect x="${vf * cell}" y="${(7 - vr) * cell}" width="${cell}" height="${cell}" fill="${(vf + vr) % 2 === 1 ? colors.light : colors.dark}"/>`;
+      }
+      for (let sq = 0; sq < 64; sq++) {
+        const p = map[sq]; if (!p) continue;
+        const af = sq % 8, ar = Math.floor(sq / 8);
+        const vf = flip ? 7 - af : af, vr = flip ? 7 - ar : ar;
+        const isWhite = p === p.toUpperCase();
+        h += `<text x="${(vf + 0.5) * cell}" y="${(7 - vr + 0.5) * cell}" text-anchor="middle" dominant-baseline="central" font-size="${cell * 0.88}" fill="${isWhite ? '#fafafa' : '#1a1a1a'}" stroke="${isWhite ? '#111' : '#eaeaea'}" stroke-width="1.3" style="font-family:'Segoe UI Symbol','Apple Symbols','Noto Sans Symbols',sans-serif;paint-order:stroke fill">${sym[p]}</text>`;
+      }
+      h += '</svg>';
+      pv.innerHTML = h;
+    }
+
+    setStatus(text) {
+      let color = '#a855f7';
+      if (text.startsWith('Giliranmu')) color = '#4ade80';
+      else if (text.startsWith('Menunggu')) color = '#94a3b8';
+      else if (text === 'Paused') color = '#fbbf24';
+      else if (/Retry|Error|Gagal|Checkmate|Stalemate|ilegal|koneksi/i.test(text)) color = '#ef4444';
+      this._pill.style.borderColor = color + 'aa';
+      this._pill.style.boxShadow = `0 10px 28px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.12),0 0 18px ${color}44`;
+      const dot = this._pill.querySelector('#cv-dot');
+      if (dot) { dot.style.background = color; dot.style.boxShadow = `0 0 8px ${color}`; }
+      const ps = this._popup.querySelector('#cv-popup-status');
+      if (ps) { ps.textContent = text; ps.style.color = color; }
+    }
+
+    updateEngineInfo() {
+      const ei = this._popup.querySelector('#cv-engine-info');
+      if (ei) ei.textContent = this._engine.getStatusSummary();
+      const pill = this._popup.querySelector('#cv-conn-pill');
+      if (pill) {
+        const isErr = this._engine.connectionState === 'error';
+        pill.textContent = this._engine.getStateLabel();
+        pill.style.color = isErr ? '#f87171' : '#4ade80';
+        pill.style.background = isErr ? 'rgba(248,113,113,.15)' : 'rgba(74,222,128,.14)';
+        pill.style.borderColor = isErr ? 'rgba(248,113,113,.4)' : 'rgba(74,222,128,.35)';
+      }
+    }
+
+    updatePauseButton(paused) {
+      const btn = this._popup.querySelector('#cv-pause');
+      if (!btn) return;
+      btn.textContent = paused ? 'RESUME' : 'PAUSE';
+      btn.style.background = paused ? 'rgba(74,222,128,.18)' : 'rgba(251,191,36,.16)';
+      btn.style.color = paused ? '#4ade80' : '#fbbf24';
+      btn.style.borderColor = paused ? 'rgba(74,222,128,.4)' : 'rgba(251,191,36,.35)';
+    }
+
+    _fillAvatar(el, avatarUrl, size) {
+      if (!el) return;
+      el.textContent = '';
+      if (avatarUrl && /^https?:\/\//i.test(avatarUrl)) {
+        const img = document.createElement('img');
+        img.src = avatarUrl;
+        img.referrerPolicy = 'no-referrer';
+        img.style.cssText = 'width:100%;height:100%;object-fit:cover;display:block;';
+        el.appendChild(img);
+      } else {
+        el.innerHTML = `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="#c4b5fd"><path d="M12 2a4 4 0 1 1 0 8 4 4 0 0 1 0-8zm0 10c4.42 0 8 2.24 8 5v2H4v-2c0-2.76 3.58-5 8-5z"/></svg>`;
+      }
+    }
+
+    updateProfile(profile) {
+      const name = profile.username || 'Player';
+      const elo = profile.elo || '—';
+      const elName = this._pill.querySelector('#cv-username');
+      const elElo = this._pill.querySelector('#cv-elo');
+      const hdrName = this._popup.querySelector('#cv-hdr-name');
+      const hdrElo = this._popup.querySelector('#cv-hdr-elo');
+      if (elName) { elName.textContent = name; elName.title = name; }
+      if (elElo) elElo.textContent = elo;
+      if (hdrName) hdrName.textContent = name;
+      if (hdrElo) hdrElo.textContent = elo;
+      this._fillAvatar(this._pill.querySelector('#cv-avatar'), profile.avatar, 16);
+      this._fillAvatar(this._popup.querySelector('#cv-hdr-avatar'), profile.avatar, 14);
+      this._applyBadge(profile.title, profile.username);
+    }
+
+    _applyBadge(detectedTitle, detectedName) {
+      const choice = this._settings.get().badgeChoice;
+      const badge = choice === 'NONE' ? null : (choice === 'AUTO' ? (detectedTitle || null) : choice);
+      const el = this._pill.querySelector('#cv-badge');
+      if (el) {
+        if (!badge) el.style.display = 'none';
+        else {
+          const st = BADGE_STYLES[badge] || BADGE_STYLES.GM;
+          el.style.display = 'inline-block';
+          el.textContent = badge;
+          el.style.background = st.bg;
+          el.style.color = st.fg;
+        }
+      }
+      if (this._injectedBadgeEl && this._injectedBadgeEl.parentNode) {
+        this._injectedBadgeEl.parentNode.removeChild(this._injectedBadgeEl);
+        this._injectedBadgeEl = null;
+      }
+      if (!badge) return;
+      try {
+        const bottom = document.querySelector('.player-bottom,[class*="player-bottom"],[class*="bottom-player"]');
+        let userEl = bottom ? bottom.querySelector('.user-tagline-username,[class*="username"],[data-username]') : null;
+        if (!userEl && detectedName) {
+          const bRect = this._board.getBoardRect();
+          const all = document.querySelectorAll('div,span,a');
+          for (let i = 0; i < all.length; i++) {
+            const node = all[i], r = node.getBoundingClientRect();
+            if (bRect && r.top < bRect.bottom - 10) continue;
+            if ((node.textContent || '').trim().startsWith(detectedName)) { userEl = node; break; }
+          }
+        }
+        if (userEl && userEl.parentNode) {
+          const st = BADGE_STYLES[badge] || BADGE_STYLES.GM;
+          const span = document.createElement('span');
+          span.textContent = badge;
+          span.style.cssText = `display:inline-block;margin-right:4px;padding:1px 4px;border-radius:3px;font:800 10px/1.1 system-ui;letter-spacing:.3px;background:${st.bg};color:${st.fg};vertical-align:middle;`;
+          userEl.parentNode.insertBefore(span, userEl);
+          this._injectedBadgeEl = span;
+        }
+      } catch (e) { this._errors.capture('INJECT_BADGE', e); }
+    }
+
+    updateLevelButtons() {
+      const cfg = this._settings.get();
+      this._popup.querySelectorAll('.cv-level').forEach(btn => {
+        const i = parseInt(btn.dataset.i, 10), on = !cfg.autoElo && i === cfg.levelIdx;
+        btn.style.background = on ? 'linear-gradient(135deg,#a855f7,#7c3aed)' : 'rgba(255,255,255,.06)';
+        btn.style.color = on ? '#fff' : '#c4b5fd';
+      });
+      const autoBtn = this._popup.querySelector('.cv-auto-elo');
+      if (autoBtn) {
+        autoBtn.style.background = cfg.autoElo ? 'linear-gradient(135deg,#a855f7,#7c3aed)' : 'rgba(168,85,247,.14)';
+        autoBtn.style.color = cfg.autoElo ? '#fff' : '#c4b5fd';
+        const v = autoBtn.querySelector('#cv-auto-elo-val');
+        if (v) v.textContent = this._board.detectProfile().elo || '—';
+      }
+      const tag = this._pill.querySelector('#cv-lvl-tag');
+      if (tag) tag.textContent = cfg.autoElo ? 'AUTO' : LEVELS[cfg.levelIdx].name.toUpperCase();
+    }
+
+    updateBadgeButtons() {
+      const choice = this._settings.get().badgeChoice;
+      this._popup.querySelectorAll('.cv-badge-btn').forEach(btn => {
+        const b = btn.dataset.badge, on = b === choice;
+        if (on) {
+          const st = BADGE_STYLES[b];
+          btn.style.background = st ? st.bg : 'linear-gradient(135deg,#a855f7,#7c3aed)';
+          btn.style.color = st ? st.fg : '#fff';
+        } else {
+          btn.style.background = 'rgba(255,255,255,.06)';
+          btn.style.color = '#c4b5fd';
+        }
+      });
+    }
+
+    openPopup() {
+      if (this._popupOpen) return;
+      this._popupOpen = true;
+      this._setTab('stats');
+
+      const cfg = this._settings.get();
+      this._popup.querySelector('#cv-opacity').value = cfg.overlayOpacity;
+      this._popup.querySelector('#cv-opacity-val').textContent = Math.round(cfg.overlayOpacity * 100) + '%';
+      this._popup.querySelector('#cv-thick').value = cfg.arrowThickness;
+      this._popup.querySelector('#cv-thick-val').textContent = cfg.arrowThickness.toFixed(1) + '×';
+      this._popup.querySelector('#cv-c1').value = cfg.arrowColors[0];
+      this._popup.querySelector('#cv-c2').value = cfg.arrowColors[1];
+      this._popup.querySelector('#cv-c3').value = cfg.arrowColors[2];
+      this.updateProfile(this._board.detectProfile());
+      this.updateLevelButtons();
+      this.updateBadgeButtons();
+      this.updateHumanButton();
+      this.updateEngineInfo();
+      this.updateTopMovesList();
+      if (this._cb.onRefreshStats) this._cb.onRefreshStats();
+      const rd = this._board.readPieces();
+      if (rd.ok) this.updatePreview(this._board.mapToPlacement(rd.map), rd.map, true);
+
+      // Smooth morph animation: pill fades/shrinks -> popup scales in
+      this._pill.style.display = 'none';
+      this._popup.style.display = 'block';
+      this._popup.className = 'cv-closed';
+      this._cleanup.requestAnimationFrame(() => {
+        this._cleanup.requestAnimationFrame(() => {
+          if (this._popupOpen) this._popup.className = 'cv-open';
+        });
+      });
+    }
+
+    closePopup() {
+      if (!this._popupOpen) return;
+      this._popupOpen = false;
+      this._popup.className = 'cv-closed';
+      this._cleanup.setTimeout(() => {
+        if (!this._popupOpen) {
+          this._popup.style.display = 'none';
+          this._pill.style.display = 'flex';
+        }
+      }, 220);
+    }
+
+    dispose() {
+      if (this._injectedBadgeEl && this._injectedBadgeEl.parentNode) {
+        this._injectedBadgeEl.parentNode.removeChild(this._injectedBadgeEl);
+        this._injectedBadgeEl = null;
+      }
+    }
+  }
+
+  // =========================================================================
+  // BOOTSTRAP & MAIN COORDINATOR
+  // =========================================================================
+  const cleanup = new CleanupManager();
+  const errors = new ErrorHandler();
+  const settings = new SettingsManager(errors);
+  const chessCore = new ChessCore(null, errors);
+  const boardDetector = new BoardDetector(errors);
+  const fenManager = new FenManager(chessCore, errors);
+  const humanCheck = new HumanCheckAnalyzer();
+  const engineManager = new EngineManager();
+  const analysisManager = new AnalysisManager(chessCore, engineManager, settings, cleanup, errors);
+
+  let paused = false;
+  let loadingChessJs = false;
+  let seenPlacement = null;
+  let lastAnalyzedPlacement = null;
+  let stableCount = 0;
+  let debounceTimer = 0;
+  let loopTimer = 0;
+  let myTurnStartedAt = null;
+  const STABLE_FRAMES = 2;
+
+  const ui = new OverlayUI(boardDetector, settings, engineManager, cleanup, errors, {
+    onExit: () => stop(),
+    onRefreshStats: () => {
+      ui.updateMoveHistory(fenManager.getMoveHistory());
+      ui.updateHumanCheck(humanCheck.getSummary());
+      ui.updatePersona(analysisManager.getPersona());
+    },
+    onReset: () => {
+      fenManager.reset();
+      humanCheck.reset();
+      analysisManager.resetCache();
+      seenPlacement = null;
+      lastAnalyzedPlacement = null;
+      stableCount = 0;
+      myTurnStartedAt = null;
+      ui.clearArrows();
+      ui.updateMoveHistory([]);
+      ui.updateHumanCheck(humanCheck.getSummary());
+      ui.setStatus('Reset');
+      if (!chessCore.isReady()) ensureChessJs().then(() => processBoard(true));
+      else cleanup.setTimeout(() => processBoard(true), 120);
+    },
+    onTogglePause: () => {
+      paused = !paused;
+      ui.updatePauseButton(paused);
+      if (paused) {
+        analysisManager.cancelActive();
+        ui.clearArrows();
+        ui.setStatus('Paused');
+      } else {
+        lastAnalyzedPlacement = null;
+        stableCount = STABLE_FRAMES;
+        processBoard(true);
+      }
+    },
+    onLevelChange: (elo) => {
+      analysisManager.updatePersona(elo);
+      ui.updatePersona(analysisManager.getPersona());
+      lastAnalyzedPlacement = null;
+      stableCount = STABLE_FRAMES;
+      processBoard(true);
+    }
+  });
+
+  cleanup.onDispose(() => {
+    analysisManager.cancelActive();
+    ui.dispose();
+  });
+
+  async function processBoard(force = false) {
+    if (cleanup.stopped || paused) return;
+    if (!chessCore.isReady()) {
+      ui.setStatus(loadingChessJs ? 'Memuat chess.js…' : 'chess.js gagal dimuat (RESET)');
+      return;
+    }
+
+    const gameRes = boardDetector.detectGameResult();
+    if (gameRes && gameRes.over) {
+      analysisManager.cancelActive();
+      ui.clearArrows();
+      ui.setStatus(gameRes.label);
+      return;
+    }
+
+    const rd = boardDetector.readPieces();
+    if (!rd.ok) {
+      ui.setStatus(rd.reason === 'BOARD_NOT_FOUND' ? 'Papan tidak terdeteksi' : 'Menunggu papan…');
+      return;
+    }
+
+    const placement = boardDetector.mapToPlacement(rd.map);
+    ui.updatePreview(placement, rd.map);
+
+    if (placement === seenPlacement) stableCount++;
+    else {
+      seenPlacement = placement;
+      stableCount = 0;
+      analysisManager.cancelActive();
+    }
+
+    if (!force && stableCount < STABLE_FRAMES) return;
+    if (!force && placement === lastAnalyzedPlacement) return;
+
+    const myColor = boardDetector.isFlipped() ? 'b' : 'w';
+    const sync = fenManager.syncPlacement(placement, rd.map, myColor);
+    if (sync.error || !sync.fen) { ui.setStatus('Posisi tidak valid'); return; }
+
+    // Record move history & Human Check metric whenever WE just played a move
+    if (sync.moveApplied) {
+      ui.updateMoveHistory(fenManager.getMoveHistory());
+      const moverColor = sync.moveApplied.color || (sync.turn === 'w' ? 'b' : 'w');
+      if (moverColor === myColor) {
+        const moveTimeMs = myTurnStartedAt ? (Date.now() - myTurnStartedAt) : null;
+        humanCheck.recordPlayedMove({
+          uci: sync.uci,
+          lastEngineLines: analysisManager.getLastEngineLines(),
+          timeMs: moveTimeMs
+        });
+        ui.updateHumanCheck(humanCheck.getSummary());
+        myTurnStartedAt = null;
+      }
+    }
+
+    if (sync.status && sync.status.checkmate) { lastAnalyzedPlacement = placement; ui.clearArrows(); ui.setStatus('Checkmate'); return; }
+    if (sync.status && sync.status.stalemate) { lastAnalyzedPlacement = placement; ui.clearArrows(); ui.setStatus('Stalemate'); return; }
+
+    if (sync.turn !== myColor) {
+      lastAnalyzedPlacement = placement;
+      analysisManager.cancelActive();
+      ui.clearArrows();
+      ui.setStatus('Menunggu lawan…');
+      return;
+    }
+
+    if (!myTurnStartedAt) myTurnStartedAt = Date.now();
+    if (!force && !analysisManager.canRetry(sync.fen)) return;
+
+    lastAnalyzedPlacement = placement;
+    ui.updateEngineInfo();
+
+    const myClockSec = boardDetector.readMyClockSeconds();
+    const result = await analysisManager.analyze(sync.fen, rd.map, (msg) => {
+      if (!cleanup.stopped && !paused) ui.setStatus(msg);
+    }, myClockSec);
+    if (cleanup.stopped || paused || result.stale) return;
+
+    ui.updateEngineInfo();
+
+    if (!result.ok) {
+      const retrySec = result.retryMs ? ` (${(result.retryMs / 1000).toFixed(1)}s)` : '';
+      if (result.reason === 'OFFLINE') ui.setStatus('Tidak ada koneksi internet');
+      else if (result.reason === 'NO_LEGAL_MOVES') ui.setStatus('Respons engine ilegal');
+      else ui.setStatus(`Retry${retrySec}`);
+      lastAnalyzedPlacement = null;
+      return;
+    }
+
+    const postCheck = boardDetector.readPieces();
+    if (!postCheck.ok || boardDetector.mapToPlacement(postCheck.map) !== placement) {
+      lastAnalyzedPlacement = null;
+      return;
+    }
+
+    ui.setMoves(result.moves, true);
+    const clkStr = myClockSec !== null ? ` • ${Math.floor(myClockSec / 60)}:${String(Math.floor(myClockSec % 60)).padStart(2, '0')}` : '';
+    ui.setStatus((sync.status && sync.status.inCheck ? 'Giliranmu (Skak!)' : 'Giliranmu') + clkStr);
+  }
+
+  function scheduleDebouncedCheck() {
+    cleanup.clearTimeout(debounceTimer);
+    debounceTimer = cleanup.setTimeout(() => processBoard(false), 120);
+  }
+
+  function attachBoardObserver() {
+    const bd = boardDetector.getBoard();
+    if (bd && typeof window.MutationObserver === 'function') {
+      try {
+        const mo = new window.MutationObserver(scheduleDebouncedCheck);
+        mo.observe(bd, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style'] });
+        cleanup.trackObserver(mo);
+      } catch (e) { errors.capture('MUTATION_OBSERVER', e); }
+    }
+  }
+
+  function startHeartbeat() {
+    let tickNum = 0;
+    const step = () => {
+      if (cleanup.stopped) return;
+      tickNum++;
+      if (tickNum % 3 === 0) ui.updateProfile(boardDetector.detectProfile());
+      processBoard(false);
+      loopTimer = cleanup.setTimeout(step, 500);
+    };
+    loopTimer = cleanup.setTimeout(step, 400);
+  }
+
+  async function ensureChessJs() {
+    if (chessCore.isReady() || loadingChessJs || cleanup.stopped) return chessCore.isReady();
+    loadingChessJs = true;
+    ui.setStatus('Memuat chess.js…');
+    const ok = await chessCore.autoLoad((msg) => { if (!cleanup.stopped) ui.setStatus(msg); });
+    loadingChessJs = false;
+    if (ok && !cleanup.stopped) { ui.setStatus('Siap'); processBoard(true); }
+    else if (!cleanup.stopped) ui.setStatus('chess.js gagal dimuat (CSP/offline)');
+    return ok;
+  }
+
+  function stop() {
+    if (cleanup.stopped) return;
+    cleanup.clearTimeout(debounceTimer);
+    cleanup.clearTimeout(loopTimer);
+    cleanup.cleanup();
+    window.__cv = null;
+  }
+
+  ui.updateProfile(boardDetector.detectProfile(true));
+  ui.updateLevelButtons();
+  ui.updateBadgeButtons();
+  ui.updateHumanButton();
+  ui.updatePersona(analysisManager.getPersona());
+  ui.updateHumanCheck(humanCheck.getSummary());
+  ui.updateEngineInfo();
+  attachBoardObserver();
+  startHeartbeat();
+  ensureChessJs();
+
+  window.__cv = {
+    version: '2.5.0',
+    stop,
+    getState: () => ({
+      paused,
+      fen: fenManager.getCurrentFen(),
+      moveHistory: fenManager.getMoveHistory(),
+      humanCheck: humanCheck.getSummary(),
+      persona: analysisManager.getPersona(),
+      engineState: engineManager.connectionState,
+      engineSource: engineManager.lastSource,
+      resources: cleanup.stats(),
+      errors: errors.getHistory()
+    }),
+    modules: {
+      CleanupManager,
+      ErrorHandler,
+      SettingsManager,
+      ChessCore,
+      BoardDetector,
+      FenManager,
+      HumanCheckAnalyzer,
+      EngineManager,
+      AnalysisManager,
+      OverlayUI,
+      computeThinkTime
+    }
+  };
+})();
