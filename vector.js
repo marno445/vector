@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VECTOR Chess Analyzer (Local Stockfish)
 // @namespace    vector-chess-local
-// @version      2.9.1
+// @version      3.0.0
 // @description  Chess analysis overlay with Local Stockfish (127.0.0.1:8787), Auto Move, and Auto Play
 // @match        https://www.chess.com/*
 // @match        https://chess.com/*
@@ -739,6 +739,35 @@
       return null;
     }
 
+    /**
+     * Detect game increment in seconds from visible time control labels (e.g. "3 + 2", "1+1").
+     * Returns a non-negative integer (or null when unavailable).
+     */
+    detectTimeControlIncrement() {
+      try {
+        const selectors = [
+          '[data-cy="game-time-control"]',
+          '.game-header-component',
+          '.live-game-header-component',
+          '[class*="time-control"]',
+          '.game-over-buttons-component'
+        ];
+        for (const sel of selectors) {
+          const el = document.querySelector(sel);
+          if (!el) continue;
+          const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+          const m = txt.match(/\b\d{1,3}\s*\+\s*(\d{1,2})\b/);
+          if (m) {
+            const inc = parseInt(m[1], 10);
+            if (Number.isFinite(inc) && inc >= 0 && inc <= 180) return inc;
+          }
+        }
+      } catch (e) {
+        this._errors.capture('DETECT_INCREMENT', e);
+      }
+      return null;
+    }
+
     formatClock(sec) {
       if (sec === null || !Number.isFinite(sec) || sec < 0) return '—';
       if (sec < 10) return '0:0' + sec.toFixed(1);
@@ -1196,12 +1225,12 @@
   }
 
   // =========================================================================
-  // 7. HumanCheckAnalyzer — Client-side heuristic (1–100)
-  //    NOTE: Heuristic approximation ONLY (not Chess.com's server anti-cheat).
+  // 7. HumanCheckAnalyzer — Local game-quality, accuracy, ACPL & timing stats
+  //    NOTE: Observational statistics only (NOT Chess.com detection prediction).
   // =========================================================================
   class HumanCheckAnalyzer {
     constructor() {
-      this._records = []; // { uci, top1, cpLoss, timeMs }
+      this._records = []; // { uci, top1, top3, cpLoss, timeMs }
     }
 
     reset() {
@@ -1209,43 +1238,55 @@
     }
 
     recordPlayedMove({ uci, lastEngineLines, timeMs }) {
-      if (!uci) return;
+      if (!uci || typeof uci !== 'string') return;
+      const normUci = uci.toLowerCase();
       let top1 = null;
       let top3 = null;
       let cpLoss = null;
-      // Score strictly when the engine returned multiple candidate moves
+      // Only score move quality when we have real engine evaluations for comparison
       if (Array.isArray(lastEngineLines) && lastEngineLines.length >= 2) {
         const best = lastEngineLines[0];
-        top1 = best.move === uci;
-        const idx = lastEngineLines.findIndex(l => l.move === uci);
+        const bestCp = Number(best.cp) || 0;
+        top1 = best.move === normUci;
+        const idx = lastEngineLines.findIndex(l => l.move === normUci);
         top3 = idx !== -1 && idx < 3;
         if (idx !== -1) {
-          cpLoss = Math.max(0, (best.cp || 0) - (lastEngineLines[idx].cp || 0));
+          cpLoss = Math.max(0, bestCp - (Number(lastEngineLines[idx].cp) || 0));
         } else {
-          cpLoss = 55;
+          // Move was outside evaluated MultiPV lines: record conservatively only as a lower-bound unknown
+          cpLoss = Math.max(30, bestCp - (Number(lastEngineLines[lastEngineLines.length - 1].cp) || 0));
         }
       } else if (Array.isArray(lastEngineLines) && lastEngineLines.length === 1) {
-        // Single-move response: record deviation honestly without assuming 0 cpLoss
-        if (lastEngineLines[0].move !== uci) {
+        const best = lastEngineLines[0];
+        if (best.move === normUci) {
+          top1 = true;
+          top3 = true;
+          cpLoss = 0;
+        } else {
           top1 = false;
           top3 = false;
-          cpLoss = 35;
+          cpLoss = null; // Single-PV response cannot measure exact cp loss of an alternative
         }
       }
       this._records.push({
-        uci,
+        uci: normUci,
         top1,
         top3,
         cpLoss,
         timeMs: Number.isFinite(timeMs) && timeMs > 0 ? timeMs : null
       });
-      if (this._records.length > 80) this._records.shift();
+      if (this._records.length > 100) this._records.shift();
     }
 
     getSummary() {
       const total = this._records.length;
-      const evalSamples = this._records.filter(r => r.top1 !== null);
+      const evalRecords = this._records.filter(r => r.top1 !== null);
+      const cpRecords = this._records.filter(r => r.cpLoss !== null && Number.isFinite(r.cpLoss));
       const timeSamples = this._records.filter(r => r.timeMs !== null).map(r => r.timeMs);
+
+      const evalCount = evalRecords.length;
+      const timeCount = timeSamples.length;
+      const confidence = evalCount >= 15 ? 'tinggi' : (evalCount >= 6 ? 'sedang' : 'rendah');
 
       if (total < 1) {
         return {
@@ -1253,80 +1294,100 @@
           label: 'Belum ada data',
           color: '#94a3b8',
           samples: 0,
+          evalSamples: 0,
+          timeSamples: 0,
           confidence: 'rendah',
           top1Pct: null,
           top3Pct: null,
           acpl: null,
-          timeCv: null
+          timeCv: null,
+          accuracy: { top1Pct: null, top3Pct: null, samples: 0 },
+          quality: { score: null, label: 'Belum ada data', acpl: null, samples: 0 },
+          timing: { samples: 0, meanMs: null, medianMs: null, cv: null }
         };
       }
 
-      const top1Pct = evalSamples.length
-        ? Math.round((evalSamples.filter(r => r.top1).length / evalSamples.length) * 100)
+      const top1Pct = evalCount
+        ? Math.round((evalRecords.filter(r => r.top1).length / evalCount) * 100)
         : null;
-      const top3Pct = evalSamples.length
-        ? Math.round((evalSamples.filter(r => r.top3).length / evalSamples.length) * 100)
-        : null;
-
-      // Robust ACPL (winsorized at 180 cp so one extreme slip doesn't dominate the average)
-      const acpl = evalSamples.length
-        ? Math.round(evalSamples.reduce((a, r) => a + Math.min(180, r.cpLoss || 0), 0) / evalSamples.length)
+      const top3Pct = evalCount
+        ? Math.round((evalRecords.filter(r => r.top3).length / evalCount) * 100)
         : null;
 
-      // Outlier-resistant timing CV: cap extreme AFK pauses at 3x median before computing CV
+      // Robust ACPL (winsorized at 180 cp so one severe tactical miss doesn't distort trend)
+      const acpl = cpRecords.length
+        ? Math.round(cpRecords.reduce((a, r) => a + Math.min(180, r.cpLoss), 0) / cpRecords.length)
+        : null;
+
+      // Separate descriptive timing statistics (informational only; never drives quality score)
+      let meanMs = null;
+      let medianMs = null;
       let timeCv = null;
-      if (timeSamples.length >= 2) {
+      if (timeCount >= 1) {
         const sorted = timeSamples.slice().sort((a, b) => a - b);
         const mid = Math.floor(sorted.length / 2);
-        const median = sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
-        const cap = Math.max(median * 3, 2500);
-        const trimmed = sorted.map(v => Math.min(v, cap));
-        const mean = trimmed.reduce((a, b) => a + b, 0) / trimmed.length;
-        const variance = trimmed.reduce((a, b) => a + Math.pow(b - mean, 2), 0) / trimmed.length;
-        timeCv = mean > 0 ? Math.sqrt(variance) / mean : 0;
+        medianMs = Math.round(sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid]);
+        meanMs = Math.round(sorted.reduce((a, b) => a + b, 0) / sorted.length);
+        if (timeCount >= 2 && meanMs > 0) {
+          const cap = Math.max(medianMs * 3, 2500);
+          const trimmed = sorted.map(v => Math.min(v, cap));
+          const tMean = trimmed.reduce((a, b) => a + b, 0) / trimmed.length;
+          const variance = trimmed.reduce((a, b) => a + Math.pow(b - tMean, 2), 0) / trimmed.length;
+          timeCv = tMean > 0 ? Math.sqrt(variance) / tMean : 0;
+        }
       }
 
-      // Weighted continuous heuristic (higher = more human-like variance, never artificially inflated)
-      // Weights: Top-1/Top-3 match (40%), Robust ACPL (30%), Outlier-trimmed Timing CV (30%)
-      let accScore = 70;
-      let acplScore = 68;
-      let timeScore = 64;
+      // Compute game-quality score STRICTLY from move evaluation data (never from timing alone)
+      let score = null;
+      let label = 'Data evaluasi kurang';
+      let color = '#94a3b8';
 
-      if (evalSamples.length >= 2) {
-        const t1Component = Math.max(15, Math.min(98, 100 - Math.max(0, top1Pct - 42) * 1.18));
-        const t3Component = top3Pct !== null
-          ? Math.max(25, Math.min(98, 100 - Math.max(0, top3Pct - 78) * 1.4))
-          : t1Component;
-        accScore = t1Component * 0.65 + t3Component * 0.35;
+      if (evalCount >= 2) {
+        const accFromTop = (top1Pct !== null && top3Pct !== null)
+          ? (top1Pct * 0.55 + top3Pct * 0.45)
+          : (top1Pct !== null ? top1Pct : 0);
 
-        if (acpl <= 5) acplScore = 22 + acpl * 4;
-        else if (acpl <= 48) acplScore = 42 + ((acpl - 5) / 43) * 54;
-        else acplScore = Math.max(38, 96 - (acpl - 48) * 0.55);
-      }
+        // Convert ACPL into a 0..100 quality component (0 cp -> 100, 100 cp -> ~40, 180 cp -> ~15)
+        const acplQuality = acpl !== null
+          ? Math.max(10, Math.min(100, Math.round(100 * Math.exp(-acpl / 110))))
+          : accFromTop;
 
-      if (timeCv !== null) {
-        if (timeCv < 0.12) timeScore = 18 + (timeCv / 0.12) * 20;
-        else if (timeCv < 0.35) timeScore = 38 + ((timeCv - 0.12) / 0.23) * 42;
-        else timeScore = Math.min(98, 80 + Math.min(18, (timeCv - 0.35) * 22));
-      }
+        score = Math.max(1, Math.min(100, Math.round(accFromTop * 0.45 + acplQuality * 0.55)));
 
-      const score = Math.max(1, Math.min(100, Math.round(accScore * 0.40 + acplScore * 0.30 + timeScore * 0.30)));
-      const confidence = total >= 15 ? 'tinggi' : (total >= 6 ? 'sedang' : 'rendah');
-
-      let label = 'Natural';
-      let color = '#4ade80';
-      if (total < 3) {
+        if (evalCount < 4) {
+          label = 'Sampel awal';
+          color = '#38bdf8';
+        } else if (score >= 85) {
+          label = 'Sangat presisi';
+          color = '#4ade80';
+        } else if (score >= 65) {
+          label = 'Baik & stabil';
+          color = '#38bdf8';
+        } else {
+          label = 'Bervariasi';
+          color = '#fbbf24';
+        }
+      } else if (evalCount === 1) {
         label = 'Sampel awal';
         color = '#38bdf8';
-      } else if (score < 45) {
-        label = 'Terlalu konsisten';
-        color = '#f87171';
-      } else if (score < 72) {
-        label = 'Campuran';
-        color = '#fbbf24';
       }
 
-      return { score, label, color, samples: total, confidence, top1Pct, top3Pct, acpl, timeCv };
+      return {
+        score,
+        label,
+        color,
+        samples: total,
+        evalSamples: evalCount,
+        timeSamples: timeCount,
+        confidence,
+        top1Pct,
+        top3Pct,
+        acpl,
+        timeCv,
+        accuracy: { top1Pct, top3Pct, samples: evalCount },
+        quality: { score, label, acpl, samples: evalCount },
+        timing: { samples: timeCount, meanMs, medianMs, cv: timeCv }
+      };
     }
   }
 
@@ -1379,6 +1440,17 @@
     return typeof uci === 'string' && /^[a-h][1-8][a-h][1-8][qrbn]?$/i.test(uci);
   }
 
+  /**
+   * Normalize centipawn score to side-to-move perspective.
+   * perspective: 'white' (scores from White's POV) | 'stm' (already side-to-move).
+   */
+  function normalizeCpToSideToMove(cp, perspective, turn) {
+    const num = Number(cp);
+    if (!Number.isFinite(num)) return 0;
+    if (perspective === 'white' && turn === 'b') return -num;
+    return num;
+  }
+
   class ChessDbAdapter {
     constructor() { this.name = 'ChessDB'; }
     async query(fen, signal, timeoutMs = 3200) {
@@ -1403,7 +1475,7 @@
         .map(m => ({ move: m.uci.toLowerCase(), cp: Number(m.score) }))
         .sort((a, b) => b.cp - a.cp);
       if (!moves.length) throw new EngineError('INVALID_RESPONSE', 'ChessDB moves failed validation');
-      return { source: this.name, depth: 12, moves };
+      return { source: this.name, depth: 12, moves, perspective: 'stm' };
     }
   }
 
@@ -1439,8 +1511,8 @@
       } else if (Number.isFinite(Number(json.evaluation))) {
         cp = Math.round(Number(json.evaluation) * 100);
       }
-      if (turn === 'b') cp = -cp;
-      return { source: this.name, depth, moves: [{ move: match[1].toLowerCase(), cp }] };
+      cp = normalizeCpToSideToMove(cp, 'white', turn);
+      return { source: this.name, depth, moves: [{ move: match[1].toLowerCase(), cp }], perspective: 'stm' };
     }
   }
 
@@ -1490,7 +1562,7 @@
           cp = Number(pv.cp);
         }
         // Lichess cloud-eval is from White's perspective -> convert to side-to-move
-        if (turn === 'b') cp = -cp;
+        cp = normalizeCpToSideToMove(cp, 'white', turn);
         moves.push({ move: uci, cp });
       }
       moves.sort((a, b) => b.cp - a.cp);
@@ -1701,7 +1773,7 @@
       }
       moves.sort((a, b) => b.cp - a.cp);
       if (!moves.length) throw new EngineError('INVALID_RESPONSE', 'LocalStockfish invalid moves');
-      return { source: this.name, depth: Number(json.depth) || 10, moves };
+      return { source: this.name, depth: Number(json.depth) || 10, moves, perspective: 'stm' };
     }
   }
 
@@ -1873,7 +1945,7 @@
         } else {
           // Standard / rapid: first valid response wins, short grace for MultiPV variety
           const first = await Promise.any(tasks);
-          if (first && first.moves && first.moves.length >= 2) {
+          if (first && first.moves && first.moves.length >= 3 && (first.depth || 0) >= 12) {
             result = first;
           } else {
             const graceMs = Math.min(280, Math.max(120, Math.round(240 * scale)));
@@ -1882,12 +1954,15 @@
             });
             const multi = await Promise.race([
               Promise.allSettled(tasks).then(rs => {
+                let best = first;
                 for (const r of rs) {
-                  if (r.status === 'fulfilled' && r.value && r.value.moves && r.value.moves.length >= 2) {
-                    return r.value;
-                  }
+                  if (r.status !== 'fulfilled' || !r.value || !r.value.moves || !r.value.moves.length) continue;
+                  const cand = r.value;
+                  const candScore = (cand.moves.length >= 2 ? 100 : 0) + Math.min(30, cand.depth || 0) + Math.min(10, cand.moves.length);
+                  const bestScore = (best.moves.length >= 2 ? 100 : 0) + Math.min(30, best.depth || 0) + Math.min(10, best.moves.length);
+                  if (candScore > bestScore) best = cand;
                 }
-                return null;
+                return best;
               }),
               grace
             ]);
@@ -1927,9 +2002,11 @@
 
   // =========================================================================
   // 9. PositionContextAnalyzer, AdaptiveTimeManager & AnalysisManager
-  //    Human-centered contextual decision logic, adaptive budgets & consistency
+  //    Deterministic, context-aware decision quality, adaptive budgets & consistency
   // =========================================================================
   const PIECE_VALUES = Object.freeze({ p: 100, n: 320, b: 330, r: 500, q: 900, k: 20000 });
+  const CENTER_SQUARES = new Set(['d4', 'e4', 'd5', 'e5']);
+  const EXTENDED_CENTER = new Set(['c3', 'd3', 'e3', 'f3', 'c4', 'f4', 'c5', 'f5', 'c6', 'd6', 'e6', 'f6']);
 
   function winProb(cp) { return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * cp)) - 1); }
   function formatCp(cp) {
@@ -1945,38 +2022,44 @@
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
     });
   }
+
+  /**
+   * Deterministic profile derived strictly from Elo tier (no random style flips).
+   */
   function createPersona(elo) {
-    const t = Math.max(0, Math.min(1, (elo - 400) / 2400));
-    const styles = ['aggressive', 'positional', 'tactical', 'balanced'];
-    const style = styles[Math.floor(Math.random() * styles.length)];
-    const blunderRate = Math.max(0.015, Math.pow(1 - t, 1.7) * 0.15);
-    const inaccuracyRate = Math.max(0.28, 0.34 + Math.pow(1 - t, 1.05) * 0.32);
+    const e = Number.isFinite(Number(elo)) ? Number(elo) : 1300;
+    const t = Math.max(0, Math.min(1, (e - 400) / 2400));
+    const style = e >= 2200 ? 'tactical' : (e >= 1600 ? 'positional' : (e >= 1000 ? 'balanced' : 'balanced'));
     return {
-      blunderRate,
-      inaccuracyRate,
+      blunderRate: 0,
+      inaccuracyRate: 0,
       style,
-      aggression: style === 'aggressive' ? 0.72 : (style === 'tactical' ? 0.80 : 0.32 + Math.random() * 0.28),
-      speed: 0.68 + Math.random() * 0.56,
-      variety: 0.52 + Math.random() * 0.32,
-      timeConsistency: 0.18 + Math.random() * 0.24
+      aggression: 0.40 + t * 0.25,
+      speed: 0.85 + t * 0.25,
+      variety: 0,
+      timeConsistency: 1.0
     };
   }
+
   function isTacticalMove(uci, map) {
     if (!uci || uci.length < 4 || !map) return false;
     const to = (uci.charCodeAt(3) - 49) * 8 + (uci.charCodeAt(2) - 97);
     return Boolean(map[to]) || uci.length >= 5;
   }
-  function weightedPickByWin(candidates, variety) {
-    if (!candidates.length) return null;
-    if (candidates.length === 1) return candidates[0];
-    const maxWin = candidates[0].win;
-    const temp = Math.max(1.2, 2 + variety * 3);
-    const weights = candidates.map(l => Math.exp(-(maxWin - l.win) / temp));
-    const total = weights.reduce((a, b) => a + b, 0);
-    let r = Math.random() * total;
-    for (let i = 0; i < candidates.length; i++) { r -= weights[i]; if (r <= 0) return candidates[i]; }
-    return candidates[0];
+
+  /**
+   * Kept for backward compatibility: deterministic highest-win selection.
+   */
+  function weightedPickByWin(candidates) {
+    if (!Array.isArray(candidates) || !candidates.length) return null;
+    let best = candidates[0];
+    for (let i = 1; i < candidates.length; i++) {
+      const c = candidates[i];
+      if ((c.win ?? winProb(c.cp || 0)) > (best.win ?? winProb(best.cp || 0))) best = c;
+    }
+    return best;
   }
+
   function computeComplexity(lines, map) {
     let c = Math.min(1, (lines ? lines.length : 0) / 20) * 0.25 + (Object.keys(map || {}).length / 32) * 0.15;
     if (lines && lines.length > 1) {
@@ -1998,12 +2081,37 @@
       return 'middlegame';
     }
 
-    _classifyLevel(score, isForced, inCheck, hasMateThreat) {
+    _classifyLevel(score, isForced, inCheck, hasMateThreat, evalGapCp) {
       if (isForced) return 'forced';
-      if (hasMateThreat || (inCheck && score >= 0.55)) return 'critical';
-      if (score >= 0.72) return 'complex';
-      if (score >= 0.42) return 'moderate';
+      if (hasMateThreat || inCheck || (score >= 0.68 && evalGapCp >= 160)) return 'critical';
+      if (score >= 0.62) return 'complex';
+      if (score >= 0.36) return 'moderate';
       return 'simple';
+    }
+
+    _computeKingSafetyMetrics(map, turn) {
+      const kingChar = turn === 'w' ? 'K' : 'k';
+      const pawnChar = turn === 'w' ? 'P' : 'p';
+      let kingSq = -1;
+      for (const k of Object.keys(map || {})) {
+        if (map[k] === kingChar) { kingSq = Number(k); break; }
+      }
+      if (kingSq < 0) return { kingSq: -1, shieldPawns: 0, kingExposed: false, castled: false };
+      const kf = kingSq % 8;
+      const kr = Math.floor(kingSq / 8);
+      const castled = (turn === 'w' && kr === 0 && (kf <= 2 || kf >= 6)) ||
+                      (turn === 'b' && kr === 7 && (kf <= 2 || kf >= 6));
+      const dir = turn === 'w' ? 1 : -1;
+      let shieldPawns = 0;
+      for (let df = -1; df <= 1; df++) {
+        const nf = kf + df;
+        const nr = kr + dir;
+        if (nf >= 0 && nf <= 7 && nr >= 0 && nr <= 7) {
+          if (map[nr * 8 + nf] === pawnChar) shieldPawns++;
+        }
+      }
+      const kingExposed = !castled && (turn === 'w' ? kr >= 1 && kr <= 4 : kr <= 6 && kr >= 3);
+      return { kingSq, shieldPawns, kingExposed, castled };
     }
 
     analyzePosition(fen, map, lastMove = null, engineLines = null) {
@@ -2011,6 +2119,7 @@
       const pieceCount = pieceKeys.length;
       const hasQueens = pieceKeys.some(k => map[k] === 'Q' || map[k] === 'q');
       const phase = this._phaseFromPieceCount(pieceCount, hasQueens);
+      const turn = (typeof fen === 'string' && fen.split(' ')[1] === 'b') ? 'b' : 'w';
       const lastTargetSq = (lastMove && typeof lastMove.uci === 'string' && lastMove.uci.length >= 4)
         ? lastMove.uci.slice(2, 4).toLowerCase()
         : null;
@@ -2027,65 +2136,79 @@
       const isNarrow = legalCount > 0 && legalCount <= 3;
 
       let capturesCount = 0;
+      let favorableCaptures = 0;
       let checksCount = 0;
       let promotionsCount = 0;
-      let recaptureMoves = new Set();
+      const recaptureMoves = new Set();
       const verboseByUci = new Map();
 
       for (let i = 0; i < legalVerbose.length; i++) {
         const mv = legalVerbose[i];
         const uci = (mv.from + mv.to + (mv.promotion || '')).toLowerCase();
         verboseByUci.set(uci, mv);
-        if (mv.captured) capturesCount++;
+        if (mv.captured) {
+          capturesCount++;
+          const gain = (PIECE_VALUES[mv.captured] || 100) - (PIECE_VALUES[mv.piece] || 100);
+          if (gain >= 0) favorableCaptures++;
+        }
         if (mv.promotion) promotionsCount++;
         if (mv.san && (mv.san.includes('+') || mv.san.includes('#'))) checksCount++;
         if (lastTargetSq && mv.to === lastTargetSq && mv.captured) recaptureMoves.add(uci);
       }
 
-      // Compute tactical tension & complexity score (0..1)
+      const kingSafety = this._computeKingSafetyMetrics(map, turn);
+      const oppKingSafety = this._computeKingSafetyMetrics(map, turn === 'w' ? 'b' : 'w');
+
       let score = 0;
       if (!isForced) {
         const branching = legalCount ? Math.min(1, legalCount / 36) : Math.min(1, pieceCount / 32);
-        score += branching * 0.28;
-        if (status.inCheck) score += 0.22;
-        score += Math.min(0.24, (capturesCount / Math.max(1, legalCount || 16)) * 0.85);
-        score += Math.min(0.14, (checksCount / Math.max(1, legalCount || 16)) * 0.70);
-        if (promotionsCount > 0) score += 0.12;
+        score += branching * 0.24;
+        if (status.inCheck) score += 0.25;
+        if (kingSafety.kingExposed) score += 0.12;
+        if (oppKingSafety.kingExposed && hasQueens) score += 0.08;
+        score += Math.min(0.22, (capturesCount / Math.max(1, legalCount || 16)) * 0.80);
+        score += Math.min(0.14, (checksCount / Math.max(1, legalCount || 16)) * 0.65);
+        if (promotionsCount > 0) score += 0.14;
+        if (favorableCaptures > 0) score += 0.08;
         if (phase === 'middlegame') score += 0.08;
-        if (phase === 'endgame' && pieceCount <= 8) score += 0.06;
+        if (phase === 'endgame' && pieceCount <= 8) score += 0.08;
       }
 
-      // Blend in evaluation sharpness when engine lines are available
       let hasMateThreat = false;
       let evalGapCp = 0;
       let topCp = 0;
+      let isSharpEval = false;
       if (Array.isArray(engineLines) && engineLines.length > 0) {
         topCp = Number(engineLines[0].cp) || 0;
         hasMateThreat = Math.abs(topCp) >= 9000;
         if (engineLines.length >= 2) {
           evalGapCp = Math.max(0, topCp - (Number(engineLines[1].cp) || 0));
           const spread = Math.max(0, topCp - (Number(engineLines[Math.min(4, engineLines.length - 1)].cp) || 0));
-          // Razor-sharp single good move increases criticality
-          if (evalGapCp >= 180) score += 0.16;
-          else if (spread <= 60 && engineLines.length >= 3) score += 0.08; // tough balanced choice
+          if (evalGapCp >= 160) { score += 0.16; isSharpEval = true; }
+          else if (spread <= 55 && engineLines.length >= 3) score += 0.08;
         }
       }
 
       score = isForced ? 0 : Math.max(0, Math.min(1, score));
-      const level = this._classifyLevel(score, isForced, status.inCheck, hasMateThreat);
+      const level = this._classifyLevel(score, isForced, status.inCheck, hasMateThreat, evalGapCp);
 
       return {
         phase,
+        turn,
         pieceCount,
         hasQueens,
         legalCount,
         isForced,
         isNarrow,
         inCheck: Boolean(status.inCheck),
+        kingSafety,
+        oppKingSafety,
         capturesCount,
+        favorableCaptures,
         checksCount,
         promotionsCount,
         hasMateThreat,
+        isSharpEval,
         evalGapCp,
         topCp,
         hasRecapture: recaptureMoves.size > 0,
@@ -2105,19 +2228,27 @@
         const uci = (l.move || '').toLowerCase();
         const win = typeof l.win === 'number' ? l.win : winProb(l.cp || 0);
         const mv = context && context.verboseByUci ? context.verboseByUci.get(uci) : null;
+        const fromSq = uci.slice(0, 2);
+        const toSq = uci.slice(2, 4);
         const isCapture = mv ? Boolean(mv.captured) : isTacticalMove(uci, map);
         const isRecapture = Boolean(context && context.recaptureMoves && context.recaptureMoves.has(uci));
         const isCheck = mv ? Boolean(mv.san && (mv.san.includes('+') || mv.san.includes('#'))) : false;
         const isPromotion = mv ? Boolean(mv.promotion) : uci.length >= 5;
+        const isCastling = mv ? Boolean(mv.flags && (mv.flags.includes('k') || mv.flags.includes('q'))) : false;
         const isDeveloping = Boolean(
           context && context.phase === 'opening' && mv &&
           (mv.piece === 'n' || mv.piece === 'b') &&
-          ((mv.color === 'w' && mv.from[1] === '1') || (mv.color === 'b' && mv.from[1] === '8'))
+          ((mv.color === 'w' && fromSq[1] === '1') || (mv.color === 'b' && fromSq[1] === '8'))
         );
-        const isCastling = mv ? Boolean(mv.flags && (mv.flags.includes('k') || mv.flags.includes('q'))) : false;
+        const isCenterControl = CENTER_SQUARES.has(toSq) || (context && context.phase === 'opening' && EXTENDED_CENTER.has(toSq));
+        const isKingWalkEarly = Boolean(
+          context && context.phase === 'opening' && mv && mv.piece === 'k' && !isCastling && !context.inCheck
+        );
         const captureGain = (mv && mv.captured)
           ? ((PIECE_VALUES[mv.captured] || 100) - (PIECE_VALUES[mv.piece] || 100))
           : 0;
+        const isSafeExchange = isCapture && captureGain >= 0;
+
         return {
           line: { ...l, win },
           uci,
@@ -2127,11 +2258,14 @@
           cpLoss: Math.max(0, bestCp - (Number(l.cp) || 0)),
           tactical: isCapture || isCheck || isPromotion,
           isCapture,
+          isSafeExchange,
           isRecapture,
           isCheck,
           isPromotion,
           isDeveloping,
           isCastling,
+          isCenterControl,
+          isKingWalkEarly,
           captureGain,
           san: mv ? mv.san : uci
         };
@@ -2142,23 +2276,50 @@
   class AdaptiveTimeManager {
     constructor() {
       this._initialDurationSec = null;
+      this._incrementSec = 0;
+      this._lastMyClockSec = null;
       this._mode = 'blitz_180';
     }
 
     reset() {
       this._initialDurationSec = null;
+      this._incrementSec = 0;
+      this._lastMyClockSec = null;
       this._mode = 'blitz_180';
     }
 
-    _modeFromDuration(sec) {
-      if (sec <= 38) return 'bullet_30';     // 30 detik: respons sangat cepat
-      if (sec <= 95) return 'bullet_60';     // 1 menit: respons cepat
-      if (sec <= 240) return 'blitz_180';    // 3 menit: seimbang
-      if (sec <= 420) return 'blitz_300';    // 5 menit: lebih fleksibel
-      return 'rapid_600';                    // 10 menit ke atas: analisis lebih mendalam
+    _modeFromEffectiveDuration(sec) {
+      if (sec <= 38) return 'bullet_30';
+      if (sec <= 95) return 'bullet_60';
+      if (sec <= 240) return 'blitz_180';
+      if (sec <= 420) return 'blitz_300';
+      return 'rapid_600';
     }
 
-    observeClock(myClockSec, oppClockSec = null) {
+    setIncrementHint(incSec) {
+      if (Number.isFinite(incSec) && incSec >= 0 && incSec <= 180) {
+        this._incrementSec = Math.round(incSec);
+        if (this._initialDurationSec !== null) {
+          this._mode = this._modeFromEffectiveDuration(this._initialDurationSec + this._incrementSec * 15);
+        }
+      }
+    }
+
+    observeClock(myClockSec, oppClockSec = null, domIncrementHint = null) {
+      if (domIncrementHint !== null) this.setIncrementHint(domIncrementHint);
+
+      // Infer increment when our clock jumps upward cleanly between moves
+      if (Number.isFinite(myClockSec) && Number.isFinite(this._lastMyClockSec)) {
+        const jump = myClockSec - this._lastMyClockSec;
+        if (jump >= 0.8 && jump <= 60 && this._incrementSec === 0) {
+          const rounded = Math.round(jump);
+          if (rounded >= 1 && rounded <= 30) this._incrementSec = rounded;
+        }
+      }
+      if (Number.isFinite(myClockSec) && myClockSec >= 0) {
+        this._lastMyClockSec = myClockSec;
+      }
+
       const candidates = [];
       if (Number.isFinite(myClockSec) && myClockSec > 0) candidates.push(myClockSec);
       if (Number.isFinite(oppClockSec) && oppClockSec > 0) candidates.push(oppClockSec);
@@ -2166,12 +2327,14 @@
       const peak = Math.max(...candidates);
       if (this._initialDurationSec === null || peak > this._initialDurationSec * 1.15) {
         this._initialDurationSec = peak;
-        this._mode = this._modeFromDuration(peak);
+        const effective = peak + this._incrementSec * 15;
+        this._mode = this._modeFromEffectiveDuration(effective);
       }
       return this._mode;
     }
 
     getMode() { return this._mode; }
+    getIncrement() { return this._incrementSec; }
     getInitialDuration() { return this._initialDurationSec; }
 
     getEngineBudget(clockSeconds, context, cfg = {}) {
@@ -2179,54 +2342,61 @@
       if (hasClock && (this._initialDurationSec === null || clockSeconds > this._initialDurationSec * 1.15)) {
         this.observeClock(clockSeconds);
       }
-      const mode = hasClock ? (clockSeconds <= 20 ? 'bullet_30' : this._mode) : this._mode;
+      const inc = this._incrementSec || 0;
+      const effectiveClock = hasClock ? (clockSeconds + inc * 12) : null;
+      const mode = hasClock ? (effectiveClock <= 24 ? 'bullet_30' : this._mode) : this._mode;
       const level = (context && context.level) || 'moderate';
       const isForced = Boolean(context && context.isForced);
       const turbo = Boolean(cfg && cfg.humanTiming === false);
 
-      // Base presets per time control mode
       const presets = {
         bullet_30: { movetime: 55,  depth: 8,  multiPv: 3, timeoutMs: 750,  fastMode: true },
         bullet_60: { movetime: 95,  depth: 10, multiPv: 4, timeoutMs: 1100, fastMode: true },
         blitz_180: { movetime: 190, depth: 12, multiPv: 5, timeoutMs: 1700, fastMode: false },
         blitz_300: { movetime: 290, depth: 13, multiPv: 5, timeoutMs: 2200, fastMode: false },
-        rapid_600: { movetime: 520, depth: 15, multiPv: 6, timeoutMs: 2900, fastMode: false }
+        rapid_600: { movetime: 480, depth: 15, multiPv: 6, timeoutMs: 2800, fastMode: false }
       };
       const p = { ...(presets[mode] || presets.blitz_180) };
 
       if (isForced) {
-        return { mode, movetime: 35, depth: 6, multiPv: 1, timeoutMs: 550, fastMode: true, turbo: true };
+        return { mode, incrementSec: inc, movetime: 35, depth: 6, multiPv: 1, timeoutMs: 500, fastMode: true, turbo: true };
       }
 
-      // Adapt for complexity & tactical criticality
+      // Scale search effort strictly by position complexity (never waste time on simple positions)
       if (level === 'simple') {
-        p.movetime = Math.round(p.movetime * 0.72);
-        p.depth = Math.max(8, p.depth - 1);
+        p.movetime = Math.max(45, Math.round(p.movetime * 0.68));
+        p.depth = Math.max(8, p.depth - 2);
+        p.multiPv = Math.max(3, p.multiPv - 1);
       } else if (level === 'complex') {
-        p.movetime = Math.round(p.movetime * 1.28);
+        p.movetime = Math.round(p.movetime * 1.25);
         p.depth = Math.min(18, p.depth + 1);
         p.multiPv = Math.min(6, p.multiPv + 1);
       } else if (level === 'critical') {
-        p.movetime = Math.round(p.movetime * 1.45);
+        p.movetime = Math.round(p.movetime * 1.40);
         p.depth = Math.min(18, p.depth + 2);
         p.multiPv = Math.min(6, p.multiPv + 1);
       }
 
-      // Hard safety caps against flagging
+      // Include increment comfort when time is low but increment provides breathing room
+      if (hasClock && inc > 0 && clockSeconds > 5 && clockSeconds <= 35) {
+        p.movetime = Math.min(160, p.movetime + inc * 15);
+      }
+
+      // Hard responsiveness caps when clock is running low
       if (hasClock) {
         if (clockSeconds <= 5) {
           p.movetime = 35; p.depth = 6; p.multiPv = 2; p.timeoutMs = 450; p.fastMode = true;
         } else if (clockSeconds <= 15) {
-          p.movetime = Math.min(p.movetime, 55);
-          p.depth = Math.min(p.depth, 8);
+          p.movetime = Math.min(p.movetime, inc >= 2 ? 85 : 55);
+          p.depth = Math.min(p.depth, inc >= 2 ? 9 : 8);
           p.multiPv = Math.min(p.multiPv, 3);
           p.timeoutMs = Math.min(p.timeoutMs, 650);
           p.fastMode = true;
-        } else if (clockSeconds <= 35) {
+        } else if (clockSeconds <= 35 && inc < 2) {
           p.movetime = Math.min(p.movetime, 95);
           p.timeoutMs = Math.min(p.timeoutMs, 950);
           p.fastMode = true;
-        } else if (clockSeconds <= 65) {
+        } else if (clockSeconds <= 60 && inc < 2) {
           p.fastMode = true;
           p.timeoutMs = Math.min(p.timeoutMs, 1300);
         }
@@ -2238,94 +2408,47 @@
         p.turbo = true;
       }
 
-      return { mode, ...p };
+      return { mode, incrementSec: inc, ...p };
     }
 
+    /**
+     * Functional, deterministic analysis pacing budget (no random delays,
+     * no artificial slowdown/speedup to mimic humans).
+     */
     computeThinkDelay(context, map, persona, recentTimes, clockSeconds = null) {
-      const pCount = (context && context.pieceCount) || Object.keys(map || {}).length;
       const level = (context && context.level) || 'moderate';
       const complexity = (context && typeof context.complexityScore === 'number')
         ? context.complexityScore
-        : 0.45;
+        : 0.4;
+      const pCount = (context && context.pieceCount) || Object.keys(map || {}).length;
       const hasClock = clockSeconds !== null && Number.isFinite(clockSeconds);
       if (hasClock) this.observeClock(clockSeconds);
-      const mode = hasClock ? this._mode : this._mode;
+      const inc = this._incrementSec || 0;
 
-      // Forced single move or obvious quick recapture -> instant natural reflex
-      if (context && context.isForced) {
-        return hasClock && clockSeconds <= 15 ? 40 : (110 + Math.round(Math.random() * 140));
-      }
+      // Forced moves and critically low time return immediately for responsiveness
+      if (context && context.isForced) return 0;
+      if (hasClock && clockSeconds <= 10 && inc < 2) return 0;
 
-      // Base thinking ranges aligned with match duration mode
-      const modeProfiles = {
-        bullet_30: { quick: [65, 160],   normal: [160, 320],  deep: [320, 560],   cap: 650 },
-        bullet_60: { quick: [120, 260],  normal: [280, 620],  deep: [620, 1150],  cap: 1300 },
-        blitz_180: { quick: [240, 520],  normal: [650, 1450], deep: [1550, 2850], cap: 3200 },
-        blitz_300: { quick: [320, 680],  normal: [900, 1950], deep: [2100, 3900], cap: 4400 },
-        rapid_600: { quick: [420, 920],  normal: [1200, 2600],deep: [2800, 5400], cap: 6200 }
+      // Modest functional pacing proportional to complexity & remaining time budget
+      const baseMsByLevel = {
+        forced: 0,
+        simple: 90,
+        moderate: 180,
+        complex: 300,
+        critical: 380
       };
-      const mp = modeProfiles[mode] || modeProfiles.blitz_180;
+      let target = baseMsByLevel[level] !== undefined ? baseMsByLevel[level] : 180;
+      target = Math.round(target * (0.85 + complexity * 0.3));
 
-      // Human-like 3-cluster rhythm weighted by position complexity (strong variance, never metronomic)
-      let pQuick = 0.30, pDeep = 0.28;
-      if (level === 'simple') { pQuick = 0.52; pDeep = 0.14; }
-      else if (level === 'complex') { pQuick = 0.15; pDeep = 0.48; }
-      else if (level === 'critical') { pQuick = 0.10; pDeep = 0.58; }
-      else if (context && context.hasRecapture && context.evalGapCp >= 120) { pQuick = 0.64; pDeep = 0.10; }
-
-      const roll = Math.random();
-      const range = roll < pQuick ? mp.quick : (roll < (1 - pDeep) ? mp.normal : mp.deep);
-      let target = range[0] + Math.random() * (range[1] - range[0]);
-      // Subtle occasional human "double-check" pause on non-bullet moderate/complex moves
-      if (mode !== 'bullet_30' && level !== 'simple' && Math.random() < 0.14) {
-        target *= 1.18 + Math.random() * 0.24;
-      }
-
-      // Apply persona speed & complexity nuance
-      const speedMult = (persona && Number.isFinite(persona.speed)) ? (1 / Math.max(0.6, Math.min(1.4, persona.speed))) : 1;
-      target *= (0.82 + complexity * 0.38) * (0.85 + speedMult * 0.15);
-
-      // Candidate count adjustment
-      const candCount = (context && context.legalCount) || 20;
-      if (candCount <= 5) target *= 0.72;
-      else if (candCount >= 32) target *= 1.08;
-
-      // Subtle phase pacing (faster in familiar openings, calmer in tense endgames)
-      if (context && context.phase === 'opening' && pCount >= 28) target *= 0.78;
-      else if (context && context.phase === 'endgame' && pCount <= 10) target *= 1.12;
-
-      // Soft anti-repetition nudge so consecutive moves don't feel metronomic
-      if (Array.isArray(recentTimes) && recentTimes.length >= 2) {
-        const prev = recentTimes[recentTimes.length - 1];
-        if (Math.abs(target - prev) < Math.max(90, prev * 0.12)) {
-          target *= (Math.random() < 0.5 ? 0.80 : 1.24);
-        }
-      }
-
-      let minMs = 45;
-      let maxMs = mp.cap;
-
-      // Remaining clock safety envelope (never let analysis consume game time)
       if (hasClock) {
-        const estRemainingMoves = Math.max(8, Math.round(pCount * 0.85));
-        const budgetCap = Math.max(90, (clockSeconds * 1000 * 0.42) / estRemainingMoves);
-        if (clockSeconds <= 5) {
-          return Math.max(25, Math.min(75, Math.round(35 + Math.random() * 35)));
-        } else if (clockSeconds <= 15) {
-          minMs = 30; maxMs = Math.min(budgetCap, 220);
-          target = Math.min(target * 0.25, maxMs);
-        } else if (clockSeconds <= 30) {
-          minMs = 45; maxMs = Math.min(budgetCap, 520);
-          target = Math.min(target * 0.45, maxMs);
-        } else if (clockSeconds <= 60) {
-          minMs = 75; maxMs = Math.min(budgetCap, 1300);
-          target = Math.min(target * 0.70, maxMs);
-        } else {
-          maxMs = Math.min(maxMs, Math.max(900, budgetCap * 2.2));
-        }
+        const estRemainingMoves = Math.max(12, Math.round(pCount * 0.9));
+        const usablePerMoveMs = ((clockSeconds * 1000) / estRemainingMoves) * 0.25 + (inc * 250);
+        target = Math.min(target, Math.max(0, Math.round(usablePerMoveMs)));
+        if (clockSeconds <= 20) target = Math.min(target, 60);
+        else if (clockSeconds <= 45) target = Math.min(target, 160);
       }
 
-      return Math.max(minMs, Math.min(maxMs, Math.round(target)));
+      return Math.max(0, Math.min(600, target));
     }
   }
 
@@ -2357,10 +2480,12 @@
       this._timeManager = new AdaptiveTimeManager();
       this._cache = new Map();
       this._cacheMax = 100;
-      this._decisionMemory = new Map(); // fen -> stabilized decision for consistency
-      this._decisionMax = 40;
+      this._decisionMemory = new Map(); // fen -> stabilized decision for hysteresis/consistency
+      this._decisionMax = 60;
       this._token = 0;
       this._activeController = null;
+      this._inFlight = false;
+      this._inFlightFen = null;
       this._persona = createPersona(settingsManager.get().elo);
       this._recentTimes = [];
       this._retryCount = 0;
@@ -2374,13 +2499,18 @@
     getLastEngineLines() { return this._lastEngineLines; }
     getLastContext() { return this._lastContext; }
     getTimeMode() { return this._timeManager.getMode(); }
+    getIncrement() { return this._timeManager.getIncrement(); }
+    isAnalyzing() { return this._inFlight; }
+    getInFlightFen() { return this._inFlightFen; }
 
-    observeClocks(myClockSec, oppClockSec) {
-      return this._timeManager.observeClock(myClockSec, oppClockSec);
+    observeClocks(myClockSec, oppClockSec, domIncrementHint = null) {
+      return this._timeManager.observeClock(myClockSec, oppClockSec, domIncrementHint);
     }
 
     cancelActive() {
       this._token++;
+      this._inFlight = false;
+      this._inFlightFen = null;
       if (this._activeController) {
         try { this._activeController.abort(); } catch (_) {}
         this._cleanup.releaseAbortController(this._activeController);
@@ -2411,7 +2541,7 @@
     _scheduleRetry(fen) {
       this._retryCount++;
       this._retryFen = fen;
-      const delay = Math.min(1200, 220 * Math.pow(1.45, Math.min(4, this._retryCount - 1))) + Math.random() * 120;
+      const delay = Math.min(1200, 250 * Math.pow(1.45, Math.min(4, this._retryCount - 1)));
       this._nextRetryAt = Date.now() + delay;
       return delay;
     }
@@ -2419,7 +2549,6 @@
     _cacheGet(fen) {
       if (!this._cache.has(fen)) return null;
       const entry = this._cache.get(fen);
-      // True LRU refresh
       this._cache.delete(fen);
       this._cache.set(fen, entry);
       return entry;
@@ -2441,7 +2570,11 @@
       this._decisionMemory.set(fen, { uci, ordered, depth, cp, source, ts: Date.now() });
     }
 
-    _pickMove(lines, map, context = null, fen = null, sourceDepth = 0) {
+    /**
+     * Deterministic move selection based on evaluation, king safety, threats,
+     * piece exchanges, phase principles, and cross-provider consistency.
+     */
+    _pickMove(lines, map, context = null, fen = null, sourceDepth = 0, sourceName = '') {
       if (!Array.isArray(lines) || !lines.length) return null;
       if (lines.length === 1) return lines[0];
 
@@ -2449,137 +2582,67 @@
       const ctx = context || this._contextAnalyzer.analyzePosition(fen, map, null, lines);
       const enriched = this._contextAnalyzer.enrichCandidates(lines, ctx, map);
       const best = enriched[0];
-      const p = this._persona;
-      const elo = this._settings.get().elo;
-      const t = Math.max(0, Math.min(1, (elo - 400) / 2400));
 
       // 1) Forced single legal move
       if (ctx.isForced) return best.line;
 
-      // 2) Consistency check: reuse previous stabilized move for same FEN unless depth/eval changed significantly
+      // 2) Mate threats: always take the fastest/strongest legal forcing line
+      if (best.line.cp >= 9000) return best.line;
+
+      // 3) Decision consistency (hysteresis across providers & re-evaluations):
+      //    Keep previously stabilized move unless new search is meaningfully deeper
+      //    OR the evaluation gap clearly justifies switching.
       if (fen && this._decisionMemory.has(fen)) {
         const prev = this._decisionMemory.get(fen);
         const match = enriched.find(c => c.uci === prev.uci);
         if (match) {
           const depthImproved = sourceDepth >= (prev.depth || 0) + 3;
-          const cpShift = Math.abs((Number(best.line.cp) || 0) - (Number(match.line.cp) || 0));
-          if (!depthImproved && (match.drop <= 2.2 || cpShift < 30)) {
+          const cpDiff = (Number(best.line.cp) || 0) - (Number(match.line.cp) || 0);
+          const sameTierSwitchThreshold = prev.source && sourceName && prev.source !== sourceName ? 40 : 30;
+          if (!depthImproved && cpDiff < sameTierSwitchThreshold && match.drop <= 2.5) {
             return match.line;
           }
         }
       }
 
-      // 3) Forced / obvious checkmate handling (never miss mate-in-1/2; longer mates still feel human)
-      if (best.line.cp >= 9000) {
-        const mateIn = Math.max(1, Math.round((10000 - Math.abs(best.line.cp)) / 10));
-        if (mateIn <= 2) return best.line;
-        if (mateIn <= 4 && elo >= 1800) return best.line;
-        const missProb = Math.max(0.03, (2200 - elo) / 5500);
-        if (Math.random() < missProb) {
-          const alt = enriched.slice(1).find(s => s.line.cp >= 350 && s.cpLoss <= 260);
-          if (alt) return alt.line;
-        }
+      // 4) In check or critical danger: pick highest-evaluated safe legal move strictly
+      if (ctx.inCheck || ctx.hasMateThreat || best.line.cp <= -300) {
         return best.line;
       }
 
-      // 4) Threat / check defense: stay smart when in check, allow safe near-equal human alternatives
-      const inDanger = ctx.inCheck || best.line.cp <= -280 || ctx.hasMateThreat;
-      if (inDanger) {
-        const safeAlts = enriched.filter(s => s.drop <= 2.8 && s.cpLoss <= 65);
-        if (safeAlts.length <= 1) return best.line;
-        if (ctx.inCheck && enriched[1].cpLoss >= 120) return best.line;
-        return weightedPickByWin(safeAlts.map(s => s.line), p.variety * 0.65) || best.line;
+      // 5) Clear best move (material/tactical edge >= 35 cp): follow best evaluation
+      if (enriched[1] && enriched[1].cpLoss >= 35) {
+        return best.line;
       }
 
-      // 5) Recapture instinct: strongly favored when decisive, but allows strong zwischenzug/alternatives
-      if (best.isRecapture && enriched[1] && enriched[1].cpLoss >= 95) {
-        if (Math.random() < 0.88) return best.line;
-      }
+      // 6) Near-equal candidates (within <= 35 cp of top move): break ties deterministically
+      //    using king safety, threats, favorable exchanges, and phase principles.
+      const tieBand = enriched.filter(c => c.cpLoss <= 35 && c.drop <= 2.5);
+      if (tieBand.length <= 1) return best.line;
 
-      // 6) Obvious winning tactic (e.g., hanging piece >= +2.2): usually spot it, rarely miss if low/mid Elo
-      if (enriched[1] && enriched[1].cpLoss >= 220 && (best.isCapture || best.isCheck || best.isPromotion)) {
-        const spotChance = Math.min(0.96, 0.72 + t * 0.24);
-        if (Math.random() < spotChance) return best.line;
-      }
-
-      // 7) Contextual candidate scoring (blends evaluation with human style, not raw centipawn)
-      const scored = enriched.map(c => {
-        let styleBonus = 0;
-        if (p.style === 'aggressive' && (c.isCheck || c.isCapture)) styleBonus += 0.45;
-        else if (p.style === 'tactical' && (c.isCapture || c.isPromotion || c.isCheck)) styleBonus += 0.55;
-        else if (p.style === 'positional' && (c.isDeveloping || c.isCastling || !c.isCapture)) styleBonus += 0.40;
-        if (c.isRecapture && c.cpLoss <= 45) styleBonus += 0.35;
-        if (c.isDeveloping && c.cpLoss <= 50) styleBonus += 0.30;
-        if (c.isCastling && c.cpLoss <= 55) styleBonus += 0.32;
-        const score = c.win + styleBonus * (1 - Math.min(1, c.drop * 0.10));
-        return { ...c, contextScore: score };
-      });
-
-      const positionWinning = best.win >= 65;
-      const positionLosing = best.win <= 35;
-
-      // 8) Losing: keep fighting with practical human complications
-      if (positionLosing) {
-        const practical = scored.slice(1).filter(s => (s.tactical || s.isCheck) && s.drop <= 7.5);
-        if (practical.length && Math.random() < 0.36 + p.aggression * 0.20) {
-          return weightedPickByWin(practical.map(s => s.line), p.variety) || practical[0].line;
+      let chosen = tieBand[0];
+      let bestScore = -Infinity;
+      for (let i = 0; i < tieBand.length; i++) {
+        const c = tieBand[i];
+        let bonus = 0;
+        if (c.isCastling && ctx.kingSafety && !ctx.kingSafety.castled) bonus += 0.90;
+        if (c.isKingWalkEarly) bonus -= 0.70;
+        if (c.isRecapture && c.cpLoss <= 25) bonus += 0.65;
+        if (c.isSafeExchange && c.captureGain > 0) bonus += 0.55;
+        if (c.isCheck && c.cpLoss <= 25) bonus += 0.35;
+        if (c.isPromotion) bonus += 0.80;
+        if (c.isDeveloping) bonus += 0.50;
+        if (c.isCenterControl) bonus += 0.30;
+        // Slight stability bias toward engine's own top rank
+        const rankPenalty = c.idx * 0.08;
+        const evalPenalty = c.cpLoss * 0.015;
+        const composite = c.win + bonus - rankPenalty - evalPenalty;
+        if (composite > bestScore) {
+          bestScore = composite;
+          chosen = c;
         }
       }
-
-      // 9) Human-balanced imperfection bands ("jago tapi tetap serasa manusia")
-      //    - Protects against ugly piece-hanging blunders (caps cpLoss in quiet/strong tiers)
-      //    - Naturally lowers Top-1 match rate into realistic ~48-64% range while keeping ACPL strong
-      const isSimple = ctx.level === 'simple';
-      const blunderBase = Math.max(0.012, Math.pow(1 - t, 1.8) * 0.12);
-      const mistakeBase = Math.max(0.04, Math.pow(1 - t, 1.35) * 0.19);
-      const inaccBase = Math.max(0.18, 0.20 + Math.pow(1 - t, 1.0) * 0.22);
-      const varietyBase = 0.26 + (1 - t) * 0.16 + p.variety * 0.12;
-      const naturalAltChance = Math.max(0.05, 0.12 - t * 0.07);
-
-      const blunderRate = (positionWinning || isSimple) ? blunderBase * 0.35 : blunderBase;
-      const mistakeRate = positionWinning ? mistakeBase * 0.60 : mistakeBase;
-      const inaccRate = positionWinning ? inaccBase * 0.85 : inaccBase;
-
-      // Rare positional slip (still skips catastrophic hanging moves at high Elo)
-      if (Math.random() < blunderRate && ctx.level !== 'critical') {
-        const maxCp = elo >= 1800 ? 155 : 220;
-        const cands = scored.slice(1).filter(s => s.drop >= 4.5 && s.drop <= 8.5 && s.cpLoss <= maxCp);
-        if (cands.length) {
-          return cands[Math.floor(Math.random() * cands.length)].line;
-        }
-      }
-
-      // Natural human #2-#4 positional alternative (keeps Top-3/Top-1 realistic without playing nonsense)
-      if (Math.random() < naturalAltChance && scored.length >= 3) {
-        const altPool = scored.slice(1).filter(s => s.idx <= 4 && s.drop <= 4.5 && s.cpLoss <= 115);
-        if (altPool.length) {
-          return weightedPickByWin(altPool.map(s => s.line), p.variety + 0.16) || altPool[0].line;
-        }
-      }
-
-      // Mild human mistake (solid recovery, never throws a full piece away for nothing)
-      if (Math.random() < mistakeRate) {
-        const cands = scored.slice(1).filter(s => s.drop >= 2.6 && s.drop <= 6.0 && s.cpLoss <= 125);
-        if (cands.length) {
-          return weightedPickByWin(cands.map(s => s.line), p.variety + 0.05) || best.line;
-        }
-      }
-
-      // Subtle positional inaccuracy (the biggest reason strong humans don't match Top-1 every move)
-      if (Math.random() < inaccRate) {
-        const cands = scored.slice(1).filter(s => s.drop >= 0.8 && s.drop <= 3.8 && s.cpLoss <= 85);
-        if (cands.length) {
-          return weightedPickByWin(cands.map(s => s.line), p.variety + 0.18) || best.line;
-        }
-      }
-
-      // Close-move style variety: blend eval + persona instead of always defaulting to index 0
-      const closePool = scored.filter(s => s.drop <= 2.8 && s.cpLoss <= 60).sort((a, b) => b.contextScore - a.contextScore);
-      if (closePool.length >= 2 && Math.random() < varietyBase) {
-        return weightedPickByWin(closePool.map(s => s.line), p.variety + 0.22) || best.line;
-      }
-
-      return best.line;
+      return chosen.line;
     }
 
     async analyze(fen, map, onStatus, clockSeconds = null, lastMove = null) {
@@ -2589,10 +2652,17 @@
       const status = this._core.getGameStatus(fen);
       if (status.gameOver) { this.cancelActive(); return { ok: true, gameOver: true, status, moves: [] }; }
 
+      // Prevent duplicate concurrent analysis on the exact same FEN
+      if (this._inFlight && this._inFlightFen === fen) {
+        return { ok: false, stale: true, duplicate: true, moves: [] };
+      }
+
       this.cancelActive();
       const myToken = this._token;
       const controller = this._cleanup.createAbortController();
       this._activeController = controller;
+      this._inFlight = true;
+      this._inFlightFen = fen;
       const cfg = this._settings.get();
       const t0 = Date.now();
 
@@ -2620,7 +2690,7 @@
           }
         }
 
-        // 2) Check LRU cache
+        // 2) Check LRU cache (re-validated against current FEN legality)
         if (!rawMoves) {
           const cached = this._cacheGet(fen);
           if (cached) {
@@ -2640,8 +2710,8 @@
         // 3) Query EngineManager with adaptive MultiPV/depth/movetime/timeout
         if (!rawMoves) {
           if (onStatus) {
-            const thinkMsgs = budget.fastMode ? ['Cepat…', 'Cek…'] : ['Hitung…', 'Berpikir…', 'Analisis…'];
-            onStatus(thinkMsgs[Math.floor(Math.random() * thinkMsgs.length)]);
+            const msg = budget.fastMode ? 'Analisis cepat…' : (preCtx.level === 'critical' ? 'Evaluasi kritis…' : 'Menganalisis…');
+            onStatus(msg);
           }
           const res = await this._engine.query(fen, controller.signal, {
             fastMode: budget.fastMode,
@@ -2666,7 +2736,7 @@
           }
         }
 
-        // Re-evaluate context now that we have real engine evaluations
+        // Re-evaluate context with real engine evaluations
         const postCtx = this._contextAnalyzer.analyzePosition(fen, map, lastMove, rawMoves);
         this._lastContext = postCtx;
 
@@ -2675,7 +2745,7 @@
         this._retryFen = null;
         this._nextRetryAt = 0;
 
-        const picked = this._pickMove(rawMoves.map(m => ({ ...m })), map, postCtx, fen, sourceDepth);
+        const picked = this._pickMove(rawMoves.map(m => ({ ...m })), map, postCtx, fen, sourceDepth, sourceName);
         const ordered = [picked, ...rawMoves.filter(l => l.move !== picked.move).map(m => ({ ...m }))].slice(0, 3);
         ordered.forEach(l => {
           l.win = winProb(l.cp || 0);
@@ -2683,7 +2753,7 @@
           l.cpLabel = formatCp(l.cp || 0);
         });
 
-        // Final consistency verification: every returned move must be strictly legal
+        // Final strict legality validation before returning recommendations
         const verifiedOrdered = this._core.filterLegalMoves(fen, ordered);
         if (!verifiedOrdered.length) {
           return { ok: false, reason: 'NO_LEGAL_MOVES', retryMs: this._scheduleRetry(fen), moves: [] };
@@ -2691,7 +2761,7 @@
 
         this._rememberDecision(fen, verifiedOrdered[0].move, verifiedOrdered, sourceDepth, verifiedOrdered[0].cp || 0, sourceName);
 
-        const criticalClock = clockSeconds !== null && clockSeconds <= 3;
+        const criticalClock = clockSeconds !== null && clockSeconds <= 10 && this._timeManager.getIncrement() < 2;
         if (cfg.humanTiming && !criticalClock) {
           const targetMs = this._timeManager.computeThinkDelay(postCtx, map, this._persona, this._recentTimes, clockSeconds);
           const waitMs = Math.max(0, targetMs - (Date.now() - t0));
@@ -2701,12 +2771,23 @@
         }
 
         if (myToken !== this._token || this._cleanup.stopped) return { ok: false, stale: true, moves: [] };
-        return { ok: true, status, moves: verifiedOrdered, context: postCtx, timeMode: this._timeManager.getMode() };
+        return {
+          ok: true,
+          status,
+          moves: verifiedOrdered,
+          context: postCtx,
+          timeMode: this._timeManager.getMode(),
+          incrementSec: this._timeManager.getIncrement()
+        };
       } catch (e) {
         if (e.name === 'AbortError' || myToken !== this._token) return { ok: false, stale: true, moves: [] };
         this._errors.capture('ANALYSIS_FAILED', e, { fen });
         return { ok: false, reason: e.code || 'API_FAILED', error: e.message, retryMs: this._scheduleRetry(fen), moves: [] };
       } finally {
+        if (myToken === this._token) {
+          this._inFlight = false;
+          this._inFlightFen = null;
+        }
         this._cleanup.releaseAbortController(controller);
         if (this._activeController === controller) this._activeController = null;
       }
@@ -2922,16 +3003,13 @@
 
     // ---------- Pre-move delay scaled to remaining clock ----------
     _computePreMoveDelay(clockSeconds) {
-      // Variance tambahan — bikin waktu drag juga tidak konsisten
+      // Deterministic minimal stabilization pause (no artificial random delays)
       if (clockSeconds !== null && Number.isFinite(clockSeconds)) {
-        if (clockSeconds <= 10) return 15 + Math.random() * 35;
-        if (clockSeconds <= 25) return 35 + Math.random() * 75;
-        if (clockSeconds <= 60) return 55 + Math.random() * 180;
-        if (clockSeconds <= 120) return 110 + Math.random() * 320;
-        if (clockSeconds <= 240) return 170 + Math.random() * 480;
-        return 240 + Math.random() * 700;
+        if (clockSeconds <= 15) return 0;
+        if (clockSeconds <= 35) return 20;
+        return 45;
       }
-      return 150 + Math.random() * 500;
+      return 45;
     }
 
     async _turboClickMove(fromSq, toSq) {
@@ -2967,39 +3045,37 @@
       const toCoords = this._getSquareCoords(toSq);
       if (!fromCoords || !toCoords) return false;
 
-      const jitter = Math.min(fromCoords.cell * 0.14, 7);
-      const fx = fromCoords.x + (Math.random() - 0.5) * jitter * 2;
-      const fy = fromCoords.y + (Math.random() - 0.5) * jitter * 2;
-      const tx = toCoords.x + (Math.random() - 0.5) * jitter * 2;
-      const ty = toCoords.y + (Math.random() - 0.5) * jitter * 2;
+      const fx = fromCoords.x;
+      const fy = fromCoords.y;
+      const tx = toCoords.x;
+      const ty = toCoords.y;
 
       const fast = clockSeconds !== null && clockSeconds <= 35;
 
-      // Hover approach
-      await this._sleep(fast ? 15 + Math.random() * 20 : 28 + Math.random() * 48);
+      // Hover approach (deterministic, abortable if board changes)
+      await this._sleep(fast ? 12 : 24);
       if (this._isStale(token, expectedPlacement)) return false;
       this._dispatch(pieceEl, 'pointerover',  { clientX: fx, clientY: fy, buttons: 0 });
       this._dispatch(pieceEl, 'pointerenter', { clientX: fx, clientY: fy, buttons: 0 });
       this._dispatch(pieceEl, 'mouseover',    { clientX: fx, clientY: fy, buttons: 0 });
       this._dispatch(pieceEl, 'mouseenter',   { clientX: fx, clientY: fy, buttons: 0 });
-      this._dispatch(pieceEl, 'pointermove',  { clientX: fx + (Math.random() - 0.5) * 2, clientY: fy + (Math.random() - 0.5) * 2, buttons: 0 });
-      await this._sleep(fast ? 10 + Math.random() * 14 : 16 + Math.random() * 26);
+      this._dispatch(pieceEl, 'pointermove',  { clientX: fx, clientY: fy, buttons: 0 });
+      await this._sleep(fast ? 10 : 18);
       if (this._isStale(token, expectedPlacement)) return false;
 
       // Press down
       this._dispatch(pieceEl, 'pointerdown', { clientX: fx, clientY: fy, button: 0, buttons: 1, which: 1 });
       this._dispatch(pieceEl, 'mousedown',   { clientX: fx, clientY: fy, button: 0, buttons: 1, which: 1 });
-      await this._sleep(fast ? 16 + Math.random() * 20 : 24 + Math.random() * 34);
+      await this._sleep(fast ? 16 : 24);
 
-      // Drag path: smooth cubic ease-out + subtle micro-jitter + optional overshoot
-      const steps = fast ? (3 + Math.floor(Math.random() * 2)) : (5 + Math.floor(Math.random() * 4));
-      const overshoot = !fast && Math.random() < 0.2 ? (Math.random() * 4 - 2) : 0;
+      // Smooth deterministic drag path (cubic ease-out)
+      const steps = fast ? 3 : 5;
       for (let i = 1; i <= steps; i++) {
-        if (!this._enabled || this._cleanup.stopped || token !== this._activeToken) break;
+        if (this._isStale(token, expectedPlacement)) return false;
         const t = i / steps;
         const e = 1 - Math.pow(1 - t, 3);
-        const x = fx + (tx - fx) * e + (Math.random() - 0.5) * 2.4 + (i === steps ? overshoot : 0);
-        const y = fy + (ty - fy) * e + (Math.random() - 0.5) * 2.4;
+        const x = fx + (tx - fx) * e;
+        const y = fy + (ty - fy) * e;
         const mp = { clientX: x, clientY: y, buttons: 1, which: 1 };
         const pageWin = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
         const pageDoc = pageWin.document || document;
@@ -3007,11 +3083,13 @@
         this._dispatch(pageWin, 'pointermove', mp);
         this._dispatch(pageDoc, 'mousemove',   mp);
         this._dispatch(pageWin, 'mousemove',   mp);
-        await this._sleep(fast ? 4 + Math.random() * 6 : 6 + Math.random() * 9);
+        await this._sleep(fast ? 5 : 8);
       }
 
-      await this._sleep(fast ? 12 + Math.random() * 18 : 22 + Math.random() * 30);
+      if (this._isStale(token, expectedPlacement)) return false;
+      await this._sleep(fast ? 12 : 20);
 
+      if (this._isStale(token, expectedPlacement)) return false;
       // Release on target element + document + window
       const releaseEl = this._findTargetElement(toSq) || targetEl;
       const fp = { clientX: tx, clientY: ty, buttons: 0, button: 0, which: 1 };
@@ -3293,8 +3371,12 @@
         this._errors.capture('AUTO_MOVE_EXEC', e, { uciMove: uci });
         return false;
       } finally {
-        this._inFlightFen = null;
-        this._cleanup.setTimeout(() => { this._busy = false; }, turbo ? 35 : 250);
+        if (token === this._activeToken) {
+          this._inFlightFen = null;
+        }
+        this._cleanup.setTimeout(() => {
+          if (token === this._activeToken) this._busy = false;
+        }, turbo ? 35 : 180);
       }
     }
   }
@@ -3782,7 +3864,8 @@
         scoreEl.style.color = summary.color;
       }
       if (labelEl) {
-        labelEl.textContent = `${summary.label}${summary.samples ? ` • ${summary.samples} langkah (${summary.confidence})` : ''}`;
+        const sampleCount = summary.evalSamples !== undefined ? summary.evalSamples : summary.samples;
+        labelEl.textContent = `${summary.label}${summary.samples ? ` • ${sampleCount}/${summary.samples} (${summary.confidence})` : ''}`;
         labelEl.style.color = summary.color;
       }
       if (barEl) {
@@ -4360,7 +4443,7 @@
     if (!settings.get().autoPlay || paused || cleanup.stopped) return;
     const now = Date.now();
     if (autoPlayTimer || now - lastAutoPlayAt < 3500) return;
-    const delay = 850 + Math.random() * 550;
+    const delay = 900;
     autoPlayTimer = cleanup.setTimeout(() => {
       autoPlayTimer = 0;
       if (!settings.get().autoPlay || paused || cleanup.stopped) return;
@@ -4529,7 +4612,8 @@
 
     // Gate arrows: only show once either player's clock has started running
     const oppClockSec = boardDetector.readOpponentClockSeconds();
-    analysisManager.observeClocks(liveClockSec, oppClockSec);
+    const domInc = boardDetector.detectTimeControlIncrement();
+    analysisManager.observeClocks(liveClockSec, oppClockSec, domInc);
     const clockRunning = boardDetector.isAnyClockRunning(liveClockSec, oppClockSec);
     if (!clockRunning) {
       analysisManager.cancelActive();
@@ -4585,7 +4669,15 @@
       return;
     }
 
-    ui.setMoves(result.moves, true);
+    // Re-validate recommended moves against the current live FEN before rendering arrows
+    const liveFen = fenManager.getCurrentFen();
+    const finalMoves = liveFen ? chessCore.filterLegalMoves(liveFen, result.moves) : result.moves;
+    if (!finalMoves.length) {
+      lastAnalyzedPlacement = null;
+      return;
+    }
+
+    ui.setMoves(finalMoves, true);
     const clkStr = myClockSec !== null ? ` • ${Math.floor(myClockSec / 60)}:${String(Math.floor(myClockSec % 60)).padStart(2, '0')}` : '';
     ui.setStatus((sync.status && sync.status.inCheck ? 'Giliranmu (Skak!)' : 'Giliranmu') + clkStr);
 
@@ -4651,7 +4743,12 @@
     cleanup.clearTimeout(debounceTimer);
     cleanup.clearTimeout(loopTimer);
     cleanup.clearTimeout(retryTimer);
+    cleanup.clearTimeout(autoPlayTimer);
+    debounceTimer = 0;
+    loopTimer = 0;
     retryTimer = 0;
+    autoPlayTimer = 0;
+    pendingAutoMove = null;
     cleanup.cleanup();
     window.__cv = null;
   }
@@ -4671,7 +4768,7 @@
   ensureChessJs();
 
   window.__cv = {
-    version: '2.9.1',
+    version: '3.0.0',
     stop,
     getState: () => ({
       paused,
