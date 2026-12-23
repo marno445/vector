@@ -85,21 +85,90 @@
     autoMove: false,
     autoPlay: false,
     autoMoveVariety: true,
-    autoMoveAltChance: 0.28,
-    autoMoveMaxWinDrop: 10,
+    autoMoveAltChance: 0.16,
+    autoMoveMaxWinDrop: 4.5,
     autoMoveImperfect: true,
-    autoMoveInaccuracyChance: 0.18,
-    autoMoveMistakeChance: 0.10,
-    autoMoveBlunderChance: 0.05,
-    autoMoveMinSafeWinPct: 68,
-    autoMoveMinSafeCp: 120,
-    autoMoveTargetAccMin: 70,
-    autoMoveTargetAccMax: 80,
-    personality: 'AUTO'
+    autoMoveInaccuracyChance: 0.08,
+    autoMoveMistakeChance: 0.025,
+    autoMoveBlunderChance: 0.008,
+    autoMoveMinSafeWinPct: 72,
+    autoMoveMinSafeCp: 130,
+    autoMoveTargetAccMin: 82,
+    autoMoveTargetAccMax: 91,
+    autoMoveGambit: true,
+    personality: 'tactical'
   });
 
   const STORAGE_KEY = 'vector_chess_settings_v22';
   const START_PLACEMENT = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR';
+
+  // Curated opening traps & gambits matched against UCI move history prefix.
+  // Priority is checked in order; every move is strictly validated for legality via chess.js.
+  const GAMBIT_BOOK = Object.freeze([
+    // --- WHITE: Alien Gambit (Caro-Kann) ---
+    { prefix: 'e2e4 c7c6 d2d4 d7d5 b1c3 d5e4 c3e4 g8f6 e4g5 h7h6', move: 'g5f7', name: 'Alien Gambit!' },
+    { prefix: 'e2e4 c7c6 d2d4 d7d5 b1c3 d5e4 c3e4 g8f6', move: 'e4g5', name: 'Alien Gambit setup' },
+    { prefix: 'e2e4 c7c6 d2d4 d7d5 b1c3 d5e4', move: 'c3e4', name: 'Caro-Kann (Alien line)' },
+    { prefix: 'e2e4 c7c6 d2d4 d7d5', move: 'b1c3', name: 'Caro-Kann (Alien line)' },
+
+    // --- WHITE: Fried Liver / Knight Attack ---
+    { prefix: 'e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 f3g5 d7d5 e4d5 f6d5', move: 'g5f7', name: 'Fried Liver!' },
+    { prefix: 'e2e4 e7e5 g1f3 b8c6 f1c4 g8f6', move: 'f3g5', name: 'Fried Liver setup' },
+
+    // --- WHITE: Legal Trap (vs Philidor) ---
+    { prefix: 'e2e4 e7e5 g1f3 d7d6 f1c4 c8g4 b1c3 g7g6', move: 'f3e5', name: 'Legal Trap!' },
+    { prefix: 'e2e4 e7e5 g1f3 d7d6 f1c4 c8g4 b1c3 h7h6', move: 'f3e5', name: 'Legal Trap!' },
+    { prefix: 'e2e4 e7e5 g1f3 d7d6 f1c4 c8g4', move: 'b1c3', name: 'Legal Trap setup' },
+
+    // --- WHITE: Smith-Morra Gambit (vs Sicilian) ---
+    { prefix: 'e2e4 c7c5 d2d4 c5d4', move: 'c2c3', name: 'Smith-Morra Gambit' },
+    { prefix: 'e2e4 c7c5', move: 'd2d4', name: 'Smith-Morra setup' },
+
+    // --- WHITE: Vienna Gambit (vs e5) ---
+    { prefix: 'e2e4 e7e5 b1c3 g8f6', move: 'f2f4', name: 'Vienna Gambit' },
+    { prefix: 'e2e4 e7e5 b1c3 b8c6 f1c4 g8f6 d2d3 f8c5', move: 'f2f4', name: 'Vienna Attack' },
+
+    // --- WHITE: Danish / Center Gambit ---
+    { prefix: 'e2e4 e7e5 d2d4 e5d4 c2c3 d4c3 f1c4 c3b2', move: 'c1b2', name: 'Danish Gambit' },
+    { prefix: 'e2e4 e7e5 d2d4 e5d4 c2c3 d4c3', move: 'f1c4', name: 'Danish Gambit' },
+
+    // --- WHITE: Scholar/Sharp e4 opening mix ---
+    { prefix: 'e2e4 e7e5 g1f3 b8c6', move: 'f1c4', name: 'Italian (Sharp)' },
+
+    // --- BLACK: Stafford Gambit (vs 1.e4 e5 2.Nf3) ---
+    { prefix: 'e2e4 e7e5 g1f3 g8f6 f3e5 b8c6 e5c6 d7c6 d2d3 f8c5', move: 'f6g4', name: 'Stafford Trap!' },
+    { prefix: 'e2e4 e7e5 g1f3 g8f6 f3e5 b8c6 e5c6', move: 'd7c6', name: 'Stafford Gambit' },
+    { prefix: 'e2e4 e7e5 g1f3 g8f6 f3e5', move: 'b8c6', name: 'Stafford Gambit!' },
+
+    // --- BLACK: Traxler Counterattack (vs Fried Liver) ---
+    { prefix: 'e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 f3g5', move: 'f8c5', name: 'Traxler Gambit!' },
+    { prefix: 'e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 f3g5 f8c5 g5f7', move: 'c5f2', name: 'Traxler Trap!' },
+
+    // --- BLACK: Rousseau Gambit (vs Italian) ---
+    { prefix: 'e2e4 e7e5 g1f3 b8c6 f1c4', move: 'f7f5', name: 'Rousseau Gambit' },
+
+    // --- BLACK: Budapest Gambit (vs 1.d4 Nf6 2.c4) ---
+    { prefix: 'd2d4 g8f6 c2c4 e7e5 d4e5', move: 'f6g4', name: 'Budapest Gambit' },
+    { prefix: 'd2d4 g8f6 c2c4', move: 'e7e5', name: 'Budapest Gambit!' },
+
+    // --- BLACK: Englund Gambit (vs 1.d4) ---
+    { prefix: 'd2d4 e7e5 d4e5 b8c6 g1f3', move: 'd8e7', name: 'Englund Trap' },
+    { prefix: 'd2d4', move: 'e7e5', name: 'Englund Gambit' }
+  ]);
+
+  function findGambitBookMove(moveHistory, chessCore, fen) {
+    if (!Array.isArray(moveHistory) || moveHistory.length > 14 || !chessCore || !fen) return null;
+    const seq = moveHistory.map(m => (m && m.uci ? String(m.uci).toLowerCase() : '')).filter(Boolean).join(' ');
+    for (let i = 0; i < GAMBIT_BOOK.length; i++) {
+      const entry = GAMBIT_BOOK[i];
+      if (entry.prefix !== seq) continue;
+      const legal = chessCore.filterLegalMoves(fen, [{ move: entry.move, cp: 80 }]);
+      if (legal && legal.length) {
+        return { move: entry.move, name: entry.name };
+      }
+    }
+    return null;
+  }
 
   // =========================================================================
   // 1. CleanupManager — Zero-leak resource registry
@@ -341,6 +410,7 @@
       if (patch.autoMoveMinSafeCp !== undefined) next.autoMoveMinSafeCp = Math.round(this._clamp(patch.autoMoveMinSafeCp, 50, 400, next.autoMoveMinSafeCp));
       if (patch.autoMoveTargetAccMin !== undefined) next.autoMoveTargetAccMin = Math.round(this._clamp(patch.autoMoveTargetAccMin, 45, 92, next.autoMoveTargetAccMin));
       if (patch.autoMoveTargetAccMax !== undefined) next.autoMoveTargetAccMax = Math.round(this._clamp(patch.autoMoveTargetAccMax, 55, 98, next.autoMoveTargetAccMax));
+      if (patch.autoMoveGambit !== undefined) next.autoMoveGambit = Boolean(patch.autoMoveGambit);
       if (patch.personality !== undefined && ['AUTO', 'positional', 'tactical', 'aggressive', 'balanced'].includes(patch.personality)) {
         next.personality = patch.personality;
       }
@@ -3927,8 +3997,8 @@
       if (bestCp >= 9000 || bestCp <= -350) return wrap(best, 0, 'best');
 
       // Dynamic target-accuracy steering (default ~70–80%, with slight per-game human drift)
-      const accMin = (Number.isFinite(cfg.autoMoveTargetAccMin) ? cfg.autoMoveTargetAccMin : 70) + (this._gameAccDrift || 0);
-      const accMax = Math.max(accMin + 4, (Number.isFinite(cfg.autoMoveTargetAccMax) ? cfg.autoMoveTargetAccMax : 80) + (this._gameAccDrift || 0));
+      const accMin = (Number.isFinite(cfg.autoMoveTargetAccMin) ? cfg.autoMoveTargetAccMin : 82) + (this._gameAccDrift || 0);
+      const accMax = Math.max(accMin + 4, (Number.isFinite(cfg.autoMoveTargetAccMax) ? cfg.autoMoveTargetAccMax : 91) + (this._gameAccDrift || 0));
       const liveAcc = this._getLiveAccuracy ? this._getLiveAccuracy() : null;
       const hasAcc = liveAcc && liveAcc.score !== null && Number.isFinite(liveAcc.score);
       // Multiplier scales error frequency up when running accuracy > accMax, down when < accMin
@@ -3963,33 +4033,33 @@
         const tiers = [
           {
             type: 'blunder',
-            chance: Math.min(0.22, (Number.isFinite(cfg.autoMoveBlunderChance) ? cfg.autoMoveBlunderChance : 0.05) * errScale),
-            minBestCp: 420,
-            minLoss: 170,
-            maxLoss: 340,
-            floorCp: Math.max(minSafeCp, 200),
-            floorWin: Math.max(minSafeWin, 72),
-            maxPerGame: 3
+            chance: Math.min(0.06, (Number.isFinite(cfg.autoMoveBlunderChance) ? cfg.autoMoveBlunderChance : 0.008) * errScale),
+            minBestCp: 650,
+            minLoss: 140,
+            maxLoss: 220,
+            floorCp: Math.max(minSafeCp, 420),
+            floorWin: Math.max(minSafeWin, 85),
+            maxPerGame: 1
           },
           {
             type: 'mistake',
-            chance: Math.min(0.35, (Number.isFinite(cfg.autoMoveMistakeChance) ? cfg.autoMoveMistakeChance : 0.10) * errScale),
-            minBestCp: 220,
-            minLoss: 90,
-            maxLoss: 210,
-            floorCp: Math.max(minSafeCp, 130),
-            floorWin: Math.max(minSafeWin, 69),
-            maxPerGame: 5
+            chance: Math.min(0.12, (Number.isFinite(cfg.autoMoveMistakeChance) ? cfg.autoMoveMistakeChance : 0.025) * errScale),
+            minBestCp: 380,
+            minLoss: 75,
+            maxLoss: 140,
+            floorCp: Math.max(minSafeCp, 260),
+            floorWin: Math.max(minSafeWin, 78),
+            maxPerGame: 2
           },
           {
             type: 'inaccuracy',
-            chance: Math.min(0.55, (Number.isFinite(cfg.autoMoveInaccuracyChance) ? cfg.autoMoveInaccuracyChance : 0.18) * errScale),
-            minBestCp: 90,
-            minLoss: 30,
-            maxLoss: 95,
-            floorCp: Math.min(minSafeCp, 75),
-            floorWin: Math.min(minSafeWin, 62),
-            maxPerGame: 12
+            chance: Math.min(0.28, (Number.isFinite(cfg.autoMoveInaccuracyChance) ? cfg.autoMoveInaccuracyChance : 0.08) * errScale),
+            minBestCp: 160,
+            minLoss: 25,
+            maxLoss: 65,
+            floorCp: Math.max(minSafeCp, 130),
+            floorWin: Math.max(minSafeWin, 72),
+            maxPerGame: 5
           }
         ];
 
@@ -4026,6 +4096,30 @@
       const maxDrop = Number.isFinite(cfg.autoMoveMaxWinDrop) ? cfg.autoMoveMaxWinDrop : 10;
 
       if (!enabled || altChance <= 0 || maxDrop <= 0) return wrap(best, 0, 'best');
+
+      // Prefer sharp/trappy/forcing alternatives (checks, captures, promotions) inside safe cp window
+      const gambitOn = Boolean(cfg.autoMoveGambit);
+      const sharpCandidates = [];
+      if (gambitOn && context && context.verboseByUci) {
+        for (let i = 0; i < moves.length; i++) {
+          const cand = moves[i];
+          if (!cand || !cand.move) continue;
+          const lossCp = bestCp - (Number(cand.cp) || 0);
+          if (lossCp > 28) continue;
+          const mvInfo = context.verboseByUci.get(cand.move.toLowerCase());
+          if (!mvInfo) continue;
+          const isCheck = Boolean(mvInfo.san && mvInfo.san.includes('+'));
+          const isCap = Boolean(mvInfo.captured);
+          const isPromo = Boolean(mvInfo.promotion);
+          if (isCheck || isPromo || isCap) {
+            sharpCandidates.push({ mv: cand, rank: i, score: (isPromo ? 3 : 0) + (isCheck ? 2 : 0) + (isCap ? 1 : 0) - lossCp * 0.04 });
+          }
+        }
+        if (sharpCandidates.length && rand() < 0.65) {
+          sharpCandidates.sort((a, b) => b.score - a.score);
+          return wrap(sharpCandidates[0].mv, sharpCandidates[0].rank, 'trap');
+        }
+      }
 
       const alts = [];
       for (let i = 1; i < moves.length; i++) {
@@ -4405,6 +4499,7 @@
         + '<button id="cv-automove-btn" class="cv-btn" type="button" style="cursor:pointer;border:none;border-radius:999px;padding:4px 9px;font:700 9.5px system-ui;">Auto: OFF</button>'
         + '<button id="cv-autoplay-btn" class="cv-btn" type="button" style="cursor:pointer;border:none;border-radius:999px;padding:4px 9px;font:700 9.5px system-ui;">Play: OFF</button>'
         + '<button id="cv-imperfect-btn" class="cv-btn" type="button" title="Inaccuracy / mistake / blunder aman saat unggul" style="cursor:pointer;border:none;border-radius:999px;padding:4px 9px;font:700 9.5px system-ui;">Salah: ON</button>'
+        + '<button id="cv-gambit-btn" class="cv-btn" type="button" title="Prioritas opening trap & gambit (Alien Gambit, Stafford, Fried Liver, dll.)" style="cursor:pointer;border:none;border-radius:999px;padding:4px 9px;font:700 9.5px system-ui;">Gambit: ON</button>'
         + '</div>'
         + '</div></div>'
         + '</div>'
@@ -4460,6 +4555,12 @@
         const next = !this._settings.get().autoMoveImperfect;
         this._settings.update({ autoMoveImperfect: next });
         this.updateImperfectButton();
+      });
+
+      add(this._popup.querySelector('#cv-gambit-btn'), 'click', () => {
+        const next = !this._settings.get().autoMoveGambit;
+        this._settings.update({ autoMoveGambit: next });
+        this.updateGambitButton();
       });
 
       add(this._popup.querySelector('#cv-opacity'), 'input', (e) => {
@@ -4790,6 +4891,16 @@
       btn.style.background = on ? 'rgba(251,191,36,.16)' : 'rgba(255,255,255,.08)';
       btn.style.color = on ? '#fbbf24' : '#94a3b8';
       btn.style.border = on ? '1px solid rgba(251,191,36,.38)' : '1px solid rgba(255,255,255,.15)';
+    }
+
+    updateGambitButton() {
+      const btn = this._popup.querySelector('#cv-gambit-btn');
+      if (!btn) return;
+      const on = this._settings.get().autoMoveGambit;
+      btn.textContent = on ? 'Gambit: ON' : 'Gambit: OFF';
+      btn.style.background = on ? 'rgba(244,114,182,.16)' : 'rgba(255,255,255,.08)';
+      btn.style.color = on ? '#f472b6' : '#94a3b8';
+      btn.style.border = on ? '1px solid rgba(244,114,182,.40)' : '1px solid rgba(255,255,255,.15)';
     }
 
     drawArrows(animate) {
@@ -5145,6 +5256,7 @@
       this.updateAutoMoveButton();
       this.updateAutoPlayButton();
       this.updateImperfectButton();
+      this.updateGambitButton();
       this.updateEngineInfo();
       this.updateTopMovesList();
       if (this._cb.onRefreshStats) this._cb.onRefreshStats();
@@ -5520,6 +5632,29 @@
     if (!myTurnStartedAt) myTurnStartedAt = Date.now();
     if (!force && !analysisManager.canRetry(sync.fen)) return;
 
+    // Fast-path: check curated Gambit & Trap opening book (Alien Gambit, Stafford, Fried Liver, etc.)
+    if (settings.get().autoMoveGambit) {
+      const gambitHit = findGambitBookMove(fenManager.getMoveHistory(), chessCore, sync.fen);
+      if (gambitHit) {
+        lastAnalyzedPlacement = placement;
+        const bookMoves = [{ move: gambitHit.move, cp: 80, win: winProb(80), pct: Math.round(winProb(80)), cpLabel: 'TRAP' }];
+        ui.setMoves(bookMoves, true);
+        const gClk = liveClockSec !== null ? ` • ${Math.floor(liveClockSec / 60)}:${String(Math.floor(liveClockSec % 60)).padStart(2, '0')}` : '';
+        ui.setStatus(`Giliranmu • ${gambitHit.name}${gClk}`);
+        if (autoMove.isEnabled() && boardDetector.isMyClockRunning(liveClockSec, oppClockSec)) {
+          pendingAutoMove = { uci: gambitHit.move, fen: sync.fen, placement, rank: 0, winDrop: 0, errorType: 'trap', context: null };
+          if (!ui.isPopupOpen() && !ui.isDragging()) {
+            autoMove.execute(gambitHit.move, sync.fen, liveClockSec, null, 'trap').then(ok => {
+              if (ok && pendingAutoMove && pendingAutoMove.placement === placement) {
+                pendingAutoMove = null;
+              }
+            });
+          }
+        }
+        return;
+      }
+    }
+
     lastAnalyzedPlacement = placement;
     ui.updateEngineInfo();
 
@@ -5687,6 +5822,7 @@
   ui.updateAutoMoveButton();
   ui.updateAutoPlayButton();
   ui.updateImperfectButton();
+  ui.updateGambitButton();
   if (settings.get().autoMove) autoMove.setEnabled(true);
   ui.updatePersona(analysisManager.getPersona());
   ui.updateHumanCheck(humanCheck.getSummary());
@@ -5709,6 +5845,11 @@
       if (altChance !== undefined) patch.autoMoveAltChance = Number(altChance);
       if (maxWinDrop !== undefined) patch.autoMoveMaxWinDrop = Number(maxWinDrop);
       return settings.update(patch);
+    },
+    setGambitMode: (enabled) => {
+      const res = settings.update({ autoMoveGambit: Boolean(enabled) });
+      ui.updateGambitButton();
+      return res;
     },
     setAccuracyTarget: ({ min, max } = {}) => {
       const patch = {};
