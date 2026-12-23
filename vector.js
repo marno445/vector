@@ -93,6 +93,8 @@
     autoMoveBlunderChance: 0.05,
     autoMoveMinSafeWinPct: 68,
     autoMoveMinSafeCp: 120,
+    autoMoveTargetAccMin: 70,
+    autoMoveTargetAccMax: 80,
     personality: 'AUTO'
   });
 
@@ -337,6 +339,8 @@
       if (patch.autoMoveBlunderChance !== undefined) next.autoMoveBlunderChance = this._clamp(patch.autoMoveBlunderChance, 0, 0.25, next.autoMoveBlunderChance);
       if (patch.autoMoveMinSafeWinPct !== undefined) next.autoMoveMinSafeWinPct = this._clamp(patch.autoMoveMinSafeWinPct, 55, 90, next.autoMoveMinSafeWinPct);
       if (patch.autoMoveMinSafeCp !== undefined) next.autoMoveMinSafeCp = Math.round(this._clamp(patch.autoMoveMinSafeCp, 50, 400, next.autoMoveMinSafeCp));
+      if (patch.autoMoveTargetAccMin !== undefined) next.autoMoveTargetAccMin = Math.round(this._clamp(patch.autoMoveTargetAccMin, 45, 92, next.autoMoveTargetAccMin));
+      if (patch.autoMoveTargetAccMax !== undefined) next.autoMoveTargetAccMax = Math.round(this._clamp(patch.autoMoveTargetAccMax, 55, 98, next.autoMoveTargetAccMax));
       if (patch.personality !== undefined && ['AUTO', 'positional', 'tactical', 'aggressive', 'balanced'].includes(patch.personality)) {
         next.personality = patch.personality;
       }
@@ -3347,6 +3351,8 @@
       this._errors = errorHandler;
       this._onAutoDisabled = typeof callbacks.onAutoDisabled === 'function' ? callbacks.onAutoDisabled : null;
       this._isMyClockRunning = typeof callbacks.isMyClockRunning === 'function' ? callbacks.isMyClockRunning : null;
+      this._getLiveAccuracy = typeof callbacks.getLiveAccuracy === 'function' ? callbacks.getLiveAccuracy : null;
+      this._gameAccDrift = (Math.random() - 0.5) * 6; // ±3% natural per-game variance
       this._enabled = false;
       this._busy = false;
       this._busyToken = 0;
@@ -3365,6 +3371,7 @@
     resetGameErrorBudget() {
       this._errorStats = { inaccuracy: 0, mistake: 0, blunder: 0 };
       this._movesSinceError = 3;
+      this._gameAccDrift = (Math.random() - 0.5) * 6; // ±3% natural per-game variance
     }
 
     isEnabled() { return this._enabled; }
@@ -3919,10 +3926,36 @@
       if (status && (status.inCheck || status.gameOver)) return wrap(best, 0, 'best');
       if (bestCp >= 9000 || bestCp <= -350) return wrap(best, 0, 'best');
 
+      // Dynamic target-accuracy steering (default ~70–80%, with slight per-game human drift)
+      const accMin = (Number.isFinite(cfg.autoMoveTargetAccMin) ? cfg.autoMoveTargetAccMin : 70) + (this._gameAccDrift || 0);
+      const accMax = Math.max(accMin + 4, (Number.isFinite(cfg.autoMoveTargetAccMax) ? cfg.autoMoveTargetAccMax : 80) + (this._gameAccDrift || 0));
+      const liveAcc = this._getLiveAccuracy ? this._getLiveAccuracy() : null;
+      const hasAcc = liveAcc && liveAcc.score !== null && Number.isFinite(liveAcc.score);
+      // Multiplier scales error frequency up when running accuracy > accMax, down when < accMin
+      let errScale = 1.0;
+      let altScale = 1.0;
+      if (hasAcc) {
+        if (liveAcc.score > accMax + 6) {
+          errScale = 2.0;
+          altScale = 1.65;
+        } else if (liveAcc.score > accMax) {
+          errScale = 1.45;
+          altScale = 1.35;
+        } else if (liveAcc.score < accMin - 5) {
+          // Dropped below target accuracy: play solidly until we climb back into range
+          errScale = 0.0;
+          altScale = 0.25;
+        } else if (liveAcc.score < accMin) {
+          errScale = 0.25;
+          altScale = 0.55;
+        }
+      }
+
       // Controlled imperfect play (inaccuracy / mistake / safe blunder) ONLY when safely ahead
       // so the position stays winning and never throws the game.
-      const lowClock = clockSeconds !== null && Number.isFinite(clockSeconds) && clockSeconds <= 20;
-      if (cfg.autoMoveImperfect && !lowClock && this._movesSinceError >= 2) {
+      const lowClock = clockSeconds !== null && Number.isFinite(clockSeconds) && clockSeconds <= 18;
+      const minCooldown = errScale >= 1.8 ? 1 : 2;
+      if (cfg.autoMoveImperfect && !lowClock && errScale > 0 && this._movesSinceError >= minCooldown) {
         const minSafeWin = Number.isFinite(cfg.autoMoveMinSafeWinPct) ? cfg.autoMoveMinSafeWinPct : 68;
         const minSafeCp = Number.isFinite(cfg.autoMoveMinSafeCp) ? cfg.autoMoveMinSafeCp : 120;
         const stats = this._errorStats || { inaccuracy: 0, mistake: 0, blunder: 0 };
@@ -3930,33 +3963,33 @@
         const tiers = [
           {
             type: 'blunder',
-            chance: Number.isFinite(cfg.autoMoveBlunderChance) ? cfg.autoMoveBlunderChance : 0.05,
-            minBestCp: 450,
-            minLoss: 180,
-            maxLoss: 350,
-            floorCp: Math.max(minSafeCp, 220),
-            floorWin: Math.max(minSafeWin, 74),
-            maxPerGame: 2
+            chance: Math.min(0.22, (Number.isFinite(cfg.autoMoveBlunderChance) ? cfg.autoMoveBlunderChance : 0.05) * errScale),
+            minBestCp: 420,
+            minLoss: 170,
+            maxLoss: 340,
+            floorCp: Math.max(minSafeCp, 200),
+            floorWin: Math.max(minSafeWin, 72),
+            maxPerGame: 3
           },
           {
             type: 'mistake',
-            chance: Number.isFinite(cfg.autoMoveMistakeChance) ? cfg.autoMoveMistakeChance : 0.10,
-            minBestCp: 260,
-            minLoss: 100,
-            maxLoss: 220,
-            floorCp: Math.max(minSafeCp, 150),
-            floorWin: Math.max(minSafeWin, 70),
-            maxPerGame: 4
+            chance: Math.min(0.35, (Number.isFinite(cfg.autoMoveMistakeChance) ? cfg.autoMoveMistakeChance : 0.10) * errScale),
+            minBestCp: 220,
+            minLoss: 90,
+            maxLoss: 210,
+            floorCp: Math.max(minSafeCp, 130),
+            floorWin: Math.max(minSafeWin, 69),
+            maxPerGame: 5
           },
           {
             type: 'inaccuracy',
-            chance: Number.isFinite(cfg.autoMoveInaccuracyChance) ? cfg.autoMoveInaccuracyChance : 0.18,
-            minBestCp: 120,
-            minLoss: 35,
-            maxLoss: 100,
-            floorCp: minSafeCp,
-            floorWin: minSafeWin,
-            maxPerGame: 8
+            chance: Math.min(0.55, (Number.isFinite(cfg.autoMoveInaccuracyChance) ? cfg.autoMoveInaccuracyChance : 0.18) * errScale),
+            minBestCp: 90,
+            minLoss: 30,
+            maxLoss: 95,
+            floorCp: Math.min(minSafeCp, 75),
+            floorWin: Math.min(minSafeWin, 62),
+            maxPerGame: 12
           }
         ];
 
@@ -3988,7 +4021,8 @@
 
       // Standard variety fallback (rank #2/#3 within maxWinDrop%)
       const enabled = Boolean(cfg.autoMoveVariety);
-      const altChance = Number.isFinite(cfg.autoMoveAltChance) ? cfg.autoMoveAltChance : 0.28;
+      const baseAltChance = Number.isFinite(cfg.autoMoveAltChance) ? cfg.autoMoveAltChance : 0.28;
+      const altChance = Math.min(0.68, baseAltChance * altScale);
       const maxDrop = Number.isFinite(cfg.autoMoveMaxWinDrop) ? cfg.autoMoveMaxWinDrop : 10;
 
       if (!enabled || altChance <= 0 || maxDrop <= 0) return wrap(best, 0, 'best');
@@ -5166,6 +5200,7 @@
   const analysisManager = new AnalysisManager(chessCore, engineManager, settings, cleanup, errors);
   const autoMove = new AutoMoveController(boardDetector, chessCore, settings, cleanup, errors, {
     isMyClockRunning: () => boardDetector.isMyClockRunning(),
+    getLiveAccuracy: () => humanCheck.getSummary(),
     onAutoDisabled: () => {
       settings.update({ autoMove: false });
       ui.updateAutoMoveButton('Auto: ERR');
@@ -5673,6 +5708,12 @@
       if (enabled !== undefined) patch.autoMoveVariety = Boolean(enabled);
       if (altChance !== undefined) patch.autoMoveAltChance = Number(altChance);
       if (maxWinDrop !== undefined) patch.autoMoveMaxWinDrop = Number(maxWinDrop);
+      return settings.update(patch);
+    },
+    setAccuracyTarget: ({ min, max } = {}) => {
+      const patch = {};
+      if (min !== undefined) patch.autoMoveTargetAccMin = Number(min);
+      if (max !== undefined) patch.autoMoveTargetAccMax = Number(max);
       return settings.update(patch);
     },
     setImperfectPlay: ({ enabled, inaccuracyChance, mistakeChance, blunderChance, minSafeWinPct, minSafeCp } = {}) => {
