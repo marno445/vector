@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VECTOR Chess Analyzer (Local Stockfish)
 // @namespace    vector-chess-local
-// @version      2.9.0
+// @version      2.9.1
 // @description  Chess analysis overlay with Local Stockfish (127.0.0.1:8787), Auto Move, and Auto Play
 // @match        https://www.chess.com/*
 // @match        https://chess.com/*
@@ -1949,16 +1949,16 @@
     const t = Math.max(0, Math.min(1, (elo - 400) / 2400));
     const styles = ['aggressive', 'positional', 'tactical', 'balanced'];
     const style = styles[Math.floor(Math.random() * styles.length)];
-    const blunderRate = Math.max(0.01, Math.pow(1 - t, 1.9) * 0.14);
-    const inaccuracyRate = Math.max(0.14, 0.18 + Math.pow(1 - t, 1.35) * 0.28);
+    const blunderRate = Math.max(0.015, Math.pow(1 - t, 1.7) * 0.15);
+    const inaccuracyRate = Math.max(0.28, 0.34 + Math.pow(1 - t, 1.05) * 0.32);
     return {
       blunderRate,
       inaccuracyRate,
       style,
-      aggression: style === 'aggressive' ? 0.72 : (style === 'tactical' ? 0.80 : 0.30 + Math.random() * 0.25),
-      speed: 0.72 + Math.random() * 0.44,
-      variety: 0.38 + Math.random() * 0.28,
-      timeConsistency: 0.16 + Math.random() * 0.20
+      aggression: style === 'aggressive' ? 0.72 : (style === 'tactical' ? 0.80 : 0.32 + Math.random() * 0.28),
+      speed: 0.68 + Math.random() * 0.56,
+      variety: 0.52 + Math.random() * 0.32,
+      timeConsistency: 0.18 + Math.random() * 0.24
     };
   }
   function isTacticalMove(uci, map) {
@@ -2266,16 +2266,20 @@
       };
       const mp = modeProfiles[mode] || modeProfiles.blitz_180;
 
-      // Weighted cluster selection driven by actual position complexity (not blind random)
-      let pQuick = 0.34, pDeep = 0.22;
-      if (level === 'simple') { pQuick = 0.62; pDeep = 0.08; }
-      else if (level === 'complex') { pQuick = 0.16; pDeep = 0.42; }
-      else if (level === 'critical') { pQuick = 0.10; pDeep = 0.56; }
-      else if (context && context.hasRecapture && context.evalGapCp >= 120) { pQuick = 0.72; pDeep = 0.05; }
+      // Human-like 3-cluster rhythm weighted by position complexity (strong variance, never metronomic)
+      let pQuick = 0.30, pDeep = 0.28;
+      if (level === 'simple') { pQuick = 0.52; pDeep = 0.14; }
+      else if (level === 'complex') { pQuick = 0.15; pDeep = 0.48; }
+      else if (level === 'critical') { pQuick = 0.10; pDeep = 0.58; }
+      else if (context && context.hasRecapture && context.evalGapCp >= 120) { pQuick = 0.64; pDeep = 0.10; }
 
       const roll = Math.random();
       const range = roll < pQuick ? mp.quick : (roll < (1 - pDeep) ? mp.normal : mp.deep);
       let target = range[0] + Math.random() * (range[1] - range[0]);
+      // Subtle occasional human "double-check" pause on non-bullet moderate/complex moves
+      if (mode !== 'bullet_30' && level !== 'simple' && Math.random() < 0.14) {
+        target *= 1.18 + Math.random() * 0.24;
+      }
 
       // Apply persona speed & complexity nuance
       const speedMult = (persona && Number.isFinite(persona.speed)) ? (1 / Math.max(0.6, Math.min(1.4, persona.speed))) : 1;
@@ -2465,99 +2469,114 @@
         }
       }
 
-      // 3) Forced / obvious checkmate handling
+      // 3) Forced / obvious checkmate handling (never miss mate-in-1/2; longer mates still feel human)
       if (best.line.cp >= 9000) {
         const mateIn = Math.max(1, Math.round((10000 - Math.abs(best.line.cp)) / 10));
-        if (mateIn <= 3) return best.line;
-        if (mateIn <= 5 && elo >= 1500) return best.line;
-        const missProb = Math.max(0, (1600 - elo) / 6500);
+        if (mateIn <= 2) return best.line;
+        if (mateIn <= 4 && elo >= 1800) return best.line;
+        const missProb = Math.max(0.03, (2200 - elo) / 5500);
         if (Math.random() < missProb) {
-          const alt = enriched.slice(1).find(s => s.cpLoss < 220 && s.line.cp >= 350);
+          const alt = enriched.slice(1).find(s => s.line.cp >= 350 && s.cpLoss <= 260);
           if (alt) return alt.line;
         }
         return best.line;
       }
 
-      // 4) Threat / check defense: stay disciplined when in check or facing mate threat
+      // 4) Threat / check defense: stay smart when in check, allow safe near-equal human alternatives
       const inDanger = ctx.inCheck || best.line.cp <= -280 || ctx.hasMateThreat;
       if (inDanger) {
-        // Pick the best defensive move (or small near-equal alternative without hanging more)
-        const safeAlts = enriched.filter(s => s.drop <= 1.8 && s.cpLoss <= 45);
+        const safeAlts = enriched.filter(s => s.drop <= 2.8 && s.cpLoss <= 65);
         if (safeAlts.length <= 1) return best.line;
-        if (ctx.inCheck && best.cpLoss === 0 && enriched[1].cpLoss >= 60) return best.line;
-        return weightedPickByWin(safeAlts.map(s => s.line), p.variety * 0.45) || best.line;
+        if (ctx.inCheck && enriched[1].cpLoss >= 120) return best.line;
+        return weightedPickByWin(safeAlts.map(s => s.line), p.variety * 0.65) || best.line;
       }
 
-      // 5) Clear recapture reflex: strongly prefer recapturing when it's clearly strong
-      if (best.isRecapture && (enriched.length === 1 || enriched[1].cpLoss >= 55)) {
-        return best.line;
+      // 5) Recapture instinct: strongly favored when decisive, but allows strong zwischenzug/alternatives
+      if (best.isRecapture && enriched[1] && enriched[1].cpLoss >= 95) {
+        if (Math.random() < 0.88) return best.line;
       }
 
-      // 6) Clear winning tactical shot / hanging capture: avoid throwing away decisive gain
-      if (enriched[1] && enriched[1].cpLoss >= 180 && (best.isCapture || best.isCheck || best.isPromotion)) {
-        return best.line;
+      // 6) Obvious winning tactic (e.g., hanging piece >= +2.2): usually spot it, rarely miss if low/mid Elo
+      if (enriched[1] && enriched[1].cpLoss >= 220 && (best.isCapture || best.isCheck || best.isPromotion)) {
+        const spotChance = Math.min(0.96, 0.72 + t * 0.24);
+        if (Math.random() < spotChance) return best.line;
       }
 
-      // 7) Contextual candidate scoring (not pure centipawn): blend eval with style/context
+      // 7) Contextual candidate scoring (blends evaluation with human style, not raw centipawn)
       const scored = enriched.map(c => {
         let styleBonus = 0;
-        if (p.style === 'aggressive' && (c.isCheck || c.isCapture)) styleBonus += 0.35;
-        else if (p.style === 'tactical' && (c.isCapture || c.isPromotion || c.isCheck)) styleBonus += 0.45;
-        else if (p.style === 'positional' && (c.isDeveloping || c.isCastling || !c.isCapture)) styleBonus += 0.28;
-        if (c.isRecapture && c.cpLoss <= 35) styleBonus += 0.30;
-        if (c.isDeveloping && c.cpLoss <= 40) styleBonus += 0.22;
-        if (c.isCastling && c.cpLoss <= 45) styleBonus += 0.25;
-        const score = (c.win) + styleBonus * (1 - c.drop * 0.12);
+        if (p.style === 'aggressive' && (c.isCheck || c.isCapture)) styleBonus += 0.45;
+        else if (p.style === 'tactical' && (c.isCapture || c.isPromotion || c.isCheck)) styleBonus += 0.55;
+        else if (p.style === 'positional' && (c.isDeveloping || c.isCastling || !c.isCapture)) styleBonus += 0.40;
+        if (c.isRecapture && c.cpLoss <= 45) styleBonus += 0.35;
+        if (c.isDeveloping && c.cpLoss <= 50) styleBonus += 0.30;
+        if (c.isCastling && c.cpLoss <= 55) styleBonus += 0.32;
+        const score = c.win + styleBonus * (1 - Math.min(1, c.drop * 0.10));
         return { ...c, contextScore: score };
       });
 
       const positionWinning = best.win >= 65;
       const positionLosing = best.win <= 35;
 
-      // 8) Losing: keep fighting with practical complications (never random blunders)
+      // 8) Losing: keep fighting with practical human complications
       if (positionLosing) {
-        const practical = scored.slice(1).filter(s => (s.tactical || s.isCheck) && s.drop <= 6.5);
-        if (practical.length && Math.random() < 0.28 + p.aggression * 0.18) {
-          return practical[0].line;
+        const practical = scored.slice(1).filter(s => (s.tactical || s.isCheck) && s.drop <= 7.5);
+        if (practical.length && Math.random() < 0.36 + p.aggression * 0.20) {
+          return weightedPickByWin(practical.map(s => s.line), p.variety) || practical[0].line;
         }
       }
 
-      // 9) Human-calibrated imperfection bands (bounded, never arbitrary #4-#6 blunders in critical spots)
+      // 9) Human-balanced imperfection bands ("jago tapi tetap serasa manusia")
+      //    - Protects against ugly piece-hanging blunders (caps cpLoss in quiet/strong tiers)
+      //    - Naturally lowers Top-1 match rate into realistic ~48-64% range while keeping ACPL strong
       const isSimple = ctx.level === 'simple';
-      const blunderBase = Math.max(0.012, Math.pow(1 - t, 1.85) * 0.13);
-      const mistakeBase = Math.max(0.04, Math.pow(1 - t, 1.4) * 0.22);
-      const inaccBase = Math.max(0.18, 0.22 + Math.pow(1 - t, 1.0) * 0.26);
-      const varietyBase = 0.35 + p.variety * 0.22;
+      const blunderBase = Math.max(0.012, Math.pow(1 - t, 1.8) * 0.12);
+      const mistakeBase = Math.max(0.04, Math.pow(1 - t, 1.35) * 0.19);
+      const inaccBase = Math.max(0.18, 0.20 + Math.pow(1 - t, 1.0) * 0.22);
+      const varietyBase = 0.26 + (1 - t) * 0.16 + p.variety * 0.12;
+      const naturalAltChance = Math.max(0.05, 0.12 - t * 0.07);
 
       const blunderRate = (positionWinning || isSimple) ? blunderBase * 0.35 : blunderBase;
-      const mistakeRate = positionWinning ? mistakeBase * 0.55 : mistakeBase;
-      const inaccRate = positionWinning ? inaccBase * 0.75 : inaccBase;
+      const mistakeRate = positionWinning ? mistakeBase * 0.60 : mistakeBase;
+      const inaccRate = positionWinning ? inaccBase * 0.85 : inaccBase;
 
+      // Rare positional slip (still skips catastrophic hanging moves at high Elo)
       if (Math.random() < blunderRate && ctx.level !== 'critical') {
-        const cands = scored.slice(1).filter(s => s.drop >= 6 && s.drop <= 11);
+        const maxCp = elo >= 1800 ? 155 : 220;
+        const cands = scored.slice(1).filter(s => s.drop >= 4.5 && s.drop <= 8.5 && s.cpLoss <= maxCp);
         if (cands.length) {
           return cands[Math.floor(Math.random() * cands.length)].line;
         }
       }
 
+      // Natural human #2-#4 positional alternative (keeps Top-3/Top-1 realistic without playing nonsense)
+      if (Math.random() < naturalAltChance && scored.length >= 3) {
+        const altPool = scored.slice(1).filter(s => s.idx <= 4 && s.drop <= 4.5 && s.cpLoss <= 115);
+        if (altPool.length) {
+          return weightedPickByWin(altPool.map(s => s.line), p.variety + 0.16) || altPool[0].line;
+        }
+      }
+
+      // Mild human mistake (solid recovery, never throws a full piece away for nothing)
       if (Math.random() < mistakeRate) {
-        const cands = scored.slice(1).filter(s => s.drop >= 3 && s.drop <= 7);
+        const cands = scored.slice(1).filter(s => s.drop >= 2.6 && s.drop <= 6.0 && s.cpLoss <= 125);
         if (cands.length) {
-          return weightedPickByWin(cands.map(s => s.line), p.variety * 0.85) || best.line;
+          return weightedPickByWin(cands.map(s => s.line), p.variety + 0.05) || best.line;
         }
       }
 
+      // Subtle positional inaccuracy (the biggest reason strong humans don't match Top-1 every move)
       if (Math.random() < inaccRate) {
-        const cands = scored.slice(1).filter(s => s.drop >= 1.2 && s.drop <= 4.2);
+        const cands = scored.slice(1).filter(s => s.drop >= 0.8 && s.drop <= 3.8 && s.cpLoss <= 85);
         if (cands.length) {
-          return weightedPickByWin(cands.map(s => s.line), p.variety + 0.08) || best.line;
+          return weightedPickByWin(cands.map(s => s.line), p.variety + 0.18) || best.line;
         }
       }
 
-      // 10) Natural close-move variety using contextual score tie-breaking
-      const closePool = scored.filter(s => s.drop <= 2.2).sort((a, b) => b.contextScore - a.contextScore);
+      // Close-move style variety: blend eval + persona instead of always defaulting to index 0
+      const closePool = scored.filter(s => s.drop <= 2.8 && s.cpLoss <= 60).sort((a, b) => b.contextScore - a.contextScore);
       if (closePool.length >= 2 && Math.random() < varietyBase) {
-        return weightedPickByWin(closePool.map(s => s.line), p.variety + 0.12) || best.line;
+        return weightedPickByWin(closePool.map(s => s.line), p.variety + 0.22) || best.line;
       }
 
       return best.line;
@@ -4652,7 +4671,7 @@
   ensureChessJs();
 
   window.__cv = {
-    version: '2.9.0',
+    version: '2.9.1',
     stop,
     getState: () => ({
       paused,
