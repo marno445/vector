@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VECTOR Chess Analyzer (Local Stockfish)
 // @namespace    vector-chess-local
-// @version      3.0.0
+// @version      3.0.1
 // @description  Chess analysis overlay with Local Stockfish (127.0.0.1:8787), Auto Move, and Auto Play
 // @match        https://www.chess.com/*
 // @match        https://chess.com/*
@@ -2807,6 +2807,7 @@
       this._onAutoDisabled = typeof callbacks.onAutoDisabled === 'function' ? callbacks.onAutoDisabled : null;
       this._enabled = false;
       this._busy = false;
+      this._busyToken = 0;
       this._activeToken = 0;
       this._lastFen = null;
       this._lastAt = 0;
@@ -2830,10 +2831,14 @@
 
     cancelPending() {
       this._activeToken++;
+      this._inFlightFen = null;
+      this._busy = false;
+      this._busyToken = 0;
     }
 
     reset() {
       this._busy = false;
+      this._busyToken = 0;
       this._lastFen = null;
       this._lastAt = 0;
       this._lastMoveUci = null;
@@ -3269,6 +3274,7 @@
 
       this._busy = true;
       const token = ++this._activeToken;
+      this._busyToken = token;
       this._inFlightFen = fen || null;
       this._lastFen = fen;
       this._lastAt = Date.now();
@@ -3371,12 +3377,18 @@
         this._errors.capture('AUTO_MOVE_EXEC', e, { uciMove: uci });
         return false;
       } finally {
-        if (token === this._activeToken) {
+        if (this._inFlightFen === fen) {
           this._inFlightFen = null;
         }
-        this._cleanup.setTimeout(() => {
-          if (token === this._activeToken) this._busy = false;
-        }, turbo ? 35 : 180);
+        if (this._busyToken === token) {
+          const releaseToken = token;
+          this._cleanup.setTimeout(() => {
+            if (this._busyToken === releaseToken) {
+              this._busy = false;
+              this._busyToken = 0;
+            }
+          }, turbo ? 35 : 180);
+        }
       }
     }
   }
@@ -4681,8 +4693,8 @@
     const clkStr = myClockSec !== null ? ` • ${Math.floor(myClockSec / 60)}:${String(Math.floor(myClockSec % 60)).padStart(2, '0')}` : '';
     ui.setStatus((sync.status && sync.status.inCheck ? 'Giliranmu (Skak!)' : 'Giliranmu') + clkStr);
 
-    if (autoMove.isEnabled() && result.moves && result.moves[0] && result.moves[0].move) {
-      pendingAutoMove = { uci: result.moves[0].move, fen: sync.fen, placement };
+    if (autoMove.isEnabled() && finalMoves && finalMoves[0] && finalMoves[0].move) {
+      pendingAutoMove = { uci: finalMoves[0].move, fen: sync.fen, placement };
       if (!ui.isPopupOpen() && !ui.isDragging()) {
         autoMove.execute(pendingAutoMove.uci, pendingAutoMove.fen, myClockSec).then(ok => {
           if (ok && pendingAutoMove && pendingAutoMove.placement === placement) {
@@ -4768,7 +4780,7 @@
   ensureChessJs();
 
   window.__cv = {
-    version: '3.0.0',
+    version: '3.0.1',
     stop,
     getState: () => ({
       paused,
