@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         VECTOR Chess Analyzer (Local Stockfish)
 // @namespace    vector-chess-local
-// @version      3.0.1
-// @description  Chess analysis overlay with Local Stockfish (127.0.0.1:8787), Auto Move, and Auto Play
+// @version      3.1.0
+// @description  Chess analysis overlay with Advanced Natural Behavior Engine, Local Stockfish (127.0.0.1:8787), Auto Move, and Auto Play
 // @match        https://www.chess.com/*
 // @match        https://chess.com/*
 // @grant        GM_xmlhttpRequest
@@ -83,7 +83,8 @@
     arrowThickness: 1.0,
     humanTiming: true,
     autoMove: false,
-    autoPlay: false
+    autoPlay: false,
+    personality: 'AUTO'
   });
 
   const STORAGE_KEY = 'vector_chess_settings_v22';
@@ -140,6 +141,20 @@
       if (id) {
         window.clearTimeout(id);
         this._timeouts.delete(id);
+      }
+    }
+
+    clearInterval(id) {
+      if (id) {
+        window.clearInterval(id);
+        this._intervals.delete(id);
+      }
+    }
+
+    unregisterObserver(observer) {
+      if (observer) {
+        try { observer.disconnect(); } catch (_) {}
+        this._observers.delete(observer);
       }
     }
 
@@ -304,6 +319,9 @@
       if (patch.humanTiming !== undefined) next.humanTiming = Boolean(patch.humanTiming);
       if (patch.autoMove !== undefined) next.autoMove = Boolean(patch.autoMove);
       if (patch.autoPlay !== undefined) next.autoPlay = Boolean(patch.autoPlay);
+      if (patch.personality !== undefined && ['AUTO', 'positional', 'tactical', 'aggressive', 'balanced'].includes(patch.personality)) {
+        next.personality = patch.personality;
+      }
       this._data = next;
       if (persist) this.save();
       return this.get();
@@ -1284,9 +1302,14 @@
       const cpRecords = this._records.filter(r => r.cpLoss !== null && Number.isFinite(r.cpLoss));
       const timeSamples = this._records.filter(r => r.timeMs !== null).map(r => r.timeMs);
 
+      const MIN_EVAL_SAMPLES = 5;
+      const BLUNDER_CP = 200;
+      const MISTAKE_CP = 100;
       const evalCount = evalRecords.length;
+      const cpCount = cpRecords.length;
       const timeCount = timeSamples.length;
-      const confidence = evalCount >= 15 ? 'tinggi' : (evalCount >= 6 ? 'sedang' : 'rendah');
+      const confidence = evalCount >= 15 ? 'tinggi' : (evalCount >= 8 ? 'sedang' : 'rendah');
+      const disclaimer = 'Statistik lokal bersifat observasional (kualitas & konsistensi langkah). Bukan prediktor deteksi bot.';
 
       if (total < 1) {
         return {
@@ -1295,15 +1318,22 @@
           color: '#94a3b8',
           samples: 0,
           evalSamples: 0,
+          cpSamples: 0,
           timeSamples: 0,
           confidence: 'rendah',
           top1Pct: null,
           top3Pct: null,
           acpl: null,
+          rawAcpl: null,
+          blunderRatePct: null,
+          consistencyScore: null,
           timeCv: null,
           accuracy: { top1Pct: null, top3Pct: null, samples: 0 },
+          blunderRate: { count: 0, pct: null, mistakesCount: 0, mistakesPct: null, thresholdCp: BLUNDER_CP, mistakeThresholdCp: MISTAKE_CP, samples: 0 },
+          consistency: { score: null, spreadCp: null, cv: null, samples: 0 },
           quality: { score: null, label: 'Belum ada data', acpl: null, samples: 0 },
-          timing: { samples: 0, meanMs: null, medianMs: null, cv: null }
+          timing: { samples: 0, meanMs: null, medianMs: null, cv: null },
+          disclaimer
         };
       }
 
@@ -1314,10 +1344,32 @@
         ? Math.round((evalRecords.filter(r => r.top3).length / evalCount) * 100)
         : null;
 
-      // Robust ACPL (winsorized at 180 cp so one severe tactical miss doesn't distort trend)
-      const acpl = cpRecords.length
-        ? Math.round(cpRecords.reduce((a, r) => a + Math.min(180, r.cpLoss), 0) / cpRecords.length)
+      // Robust ACPL (winsorized at 180 cp) + raw ACPL reported separately
+      const acpl = cpCount
+        ? Math.round(cpRecords.reduce((a, r) => a + Math.min(180, r.cpLoss), 0) / cpCount)
         : null;
+      const rawAcpl = cpCount
+        ? Math.round(cpRecords.reduce((a, r) => a + r.cpLoss, 0) / cpCount)
+        : null;
+
+      // Separate Blunder & Mistake rates
+      const blundersCount = cpCount ? cpRecords.filter(r => r.cpLoss >= BLUNDER_CP).length : 0;
+      const mistakesCount = cpCount ? cpRecords.filter(r => r.cpLoss >= MISTAKE_CP && r.cpLoss < BLUNDER_CP).length : 0;
+      const blunderRatePct = cpCount ? Math.round((blundersCount / cpCount) * 100) : null;
+      const mistakeRatePct = cpCount ? Math.round((mistakesCount / cpCount) * 100) : null;
+
+      // Separate Move-Quality Consistency (spread of centipawn loss across evaluated moves)
+      let spreadCp = null;
+      let cpCv = null;
+      let consistencyScore = null;
+      if (cpCount >= 3) {
+        const capped = cpRecords.map(r => Math.min(250, r.cpLoss));
+        const meanCp = capped.reduce((a, b) => a + b, 0) / capped.length;
+        const varCp = capped.reduce((a, b) => a + Math.pow(b - meanCp, 2), 0) / capped.length;
+        spreadCp = Math.round(Math.sqrt(varCp));
+        cpCv = meanCp > 0 ? Number((spreadCp / meanCp).toFixed(2)) : 0;
+        consistencyScore = Math.max(0, Math.min(100, Math.round(100 * Math.exp(-spreadCp / 95))));
+      }
 
       // Separate descriptive timing statistics (informational only; never drives quality score)
       let meanMs = null;
@@ -1337,27 +1389,23 @@
         }
       }
 
-      // Compute game-quality score STRICTLY from move evaluation data (never from timing alone)
+      // Compute quality score ONLY when enough evaluated samples exist (never fabricate score)
       let score = null;
-      let label = 'Data evaluasi kurang';
+      let label = `Sampel belum cukup (${evalCount}/${MIN_EVAL_SAMPLES})`;
       let color = '#94a3b8';
 
-      if (evalCount >= 2) {
+      if (evalCount >= MIN_EVAL_SAMPLES) {
         const accFromTop = (top1Pct !== null && top3Pct !== null)
           ? (top1Pct * 0.55 + top3Pct * 0.45)
           : (top1Pct !== null ? top1Pct : 0);
 
-        // Convert ACPL into a 0..100 quality component (0 cp -> 100, 100 cp -> ~40, 180 cp -> ~15)
         const acplQuality = acpl !== null
           ? Math.max(10, Math.min(100, Math.round(100 * Math.exp(-acpl / 110))))
           : accFromTop;
 
         score = Math.max(1, Math.min(100, Math.round(accFromTop * 0.45 + acplQuality * 0.55)));
 
-        if (evalCount < 4) {
-          label = 'Sampel awal';
-          color = '#38bdf8';
-        } else if (score >= 85) {
+        if (score >= 85) {
           label = 'Sangat presisi';
           color = '#4ade80';
         } else if (score >= 65) {
@@ -1367,9 +1415,6 @@
           label = 'Bervariasi';
           color = '#fbbf24';
         }
-      } else if (evalCount === 1) {
-        label = 'Sampel awal';
-        color = '#38bdf8';
       }
 
       return {
@@ -1378,15 +1423,30 @@
         color,
         samples: total,
         evalSamples: evalCount,
+        cpSamples: cpCount,
         timeSamples: timeCount,
         confidence,
         top1Pct,
         top3Pct,
         acpl,
+        rawAcpl,
+        blunderRatePct,
+        consistencyScore,
         timeCv,
         accuracy: { top1Pct, top3Pct, samples: evalCount },
+        blunderRate: {
+          count: blundersCount,
+          pct: blunderRatePct,
+          mistakesCount,
+          mistakesPct: mistakeRatePct,
+          thresholdCp: BLUNDER_CP,
+          mistakeThresholdCp: MISTAKE_CP,
+          samples: cpCount
+        },
+        consistency: { score: consistencyScore, spreadCp, cv: cpCv, samples: cpCount },
         quality: { score, label, acpl, samples: evalCount },
-        timing: { samples: timeCount, meanMs, medianMs, cv: timeCv }
+        timing: { samples: timeCount, meanMs, medianMs, cv: timeCv },
+        disclaimer
       };
     }
   }
@@ -1470,10 +1530,16 @@
       let json;
       try { json = await res.json(); } catch (_) { throw new EngineError('INVALID_RESPONSE', 'ChessDB invalid JSON'); }
       if (!json || !Array.isArray(json.moves) || !json.moves.length) throw new EngineError('EMPTY_RESPONSE', 'ChessDB empty moves');
-      const moves = json.moves
-        .filter(m => m && isValidUciString(m.uci) && Number.isFinite(Number(m.score)))
-        .map(m => ({ move: m.uci.toLowerCase(), cp: Number(m.score) }))
-        .sort((a, b) => b.cp - a.cp);
+      const seen = new Set();
+      const moves = [];
+      for (const m of json.moves) {
+        if (!m || !isValidUciString(m.uci) || !Number.isFinite(Number(m.score))) continue;
+        const uci = m.uci.toLowerCase();
+        if (seen.has(uci)) continue;
+        seen.add(uci);
+        moves.push({ move: uci, cp: Math.max(-10000, Math.min(10000, Number(m.score))) });
+      }
+      moves.sort((a, b) => b.cp - a.cp);
       if (!moves.length) throw new EngineError('INVALID_RESPONSE', 'ChessDB moves failed validation');
       return { source: this.name, depth: 12, moves, perspective: 'stm' };
     }
@@ -1511,7 +1577,7 @@
       } else if (Number.isFinite(Number(json.evaluation))) {
         cp = Math.round(Number(json.evaluation) * 100);
       }
-      cp = normalizeCpToSideToMove(cp, 'white', turn);
+      cp = Math.max(-10000, Math.min(10000, normalizeCpToSideToMove(cp, 'white', turn)));
       return { source: this.name, depth, moves: [{ move: match[1].toLowerCase(), cp }], perspective: 'stm' };
     }
   }
@@ -1562,12 +1628,13 @@
           cp = Number(pv.cp);
         }
         // Lichess cloud-eval is from White's perspective -> convert to side-to-move
-        cp = normalizeCpToSideToMove(cp, 'white', turn);
-        moves.push({ move: uci, cp });
+        const pvTokens = pv.moves.trim().split(/\s+/).filter(isValidUciString).map(t => t.toLowerCase()).slice(0, 6);
+        cp = Math.max(-10000, Math.min(10000, normalizeCpToSideToMove(cp, 'white', turn)));
+        moves.push({ move: uci, cp, pv: pvTokens });
       }
       moves.sort((a, b) => b.cp - a.cp);
       if (!moves.length) throw new EngineError('INVALID_RESPONSE', 'LichessEval moves failed validation');
-      return { source: this.name, depth: Number(json.depth) || 14, moves };
+      return { source: this.name, depth: Number(json.depth) || 14, moves, perspective: 'stm' };
     }
   }
 
@@ -1655,6 +1722,7 @@
           source: this.name,
           depth: 1,
           moves: [{ move: (mv.from + mv.to + (mv.promotion || '')).toLowerCase(), cp: Math.round(this._evalBoard(inst)) }],
+          perspective: 'stm',
           isLocal: true
         };
       }
@@ -1674,7 +1742,7 @@
         scored.push({ move: (mv.from + mv.to + (mv.promotion || '')).toLowerCase(), cp: Math.round(cp) });
       }
       scored.sort((a, b) => b.cp - a.cp);
-      return { source: this.name, depth: state.aborted ? 1 : (depth + 1), moves: scored.slice(0, 5), isLocal: true };
+      return { source: this.name, depth: state.aborted ? 1 : (depth + 1), moves: scored.slice(0, 5), perspective: 'stm', isLocal: true };
     }
   }
 
@@ -1769,7 +1837,9 @@
         const uci = m.move.toLowerCase();
         if (seen.has(uci)) continue;
         seen.add(uci);
-        moves.push({ move: uci, cp: Number(m.cp) });
+        const pv = Array.isArray(m.pv) ? m.pv.filter(isValidUciString).slice(0, 6)
+          : (typeof m.pv === 'string' ? m.pv.trim().split(/\s+/).filter(isValidUciString).slice(0, 6) : undefined);
+        moves.push({ move: uci, cp: Math.max(-10000, Math.min(10000, Number(m.cp))), ...(pv && pv.length ? { pv } : {}) });
       }
       moves.sort((a, b) => b.cp - a.cp);
       if (!moves.length) throw new EngineError('INVALID_RESPONSE', 'LocalStockfish invalid moves');
@@ -2024,17 +2094,64 @@
   }
 
   /**
-   * Deterministic profile derived strictly from Elo tier (no random style flips).
+   * Explicit evaluation weights for each Decision Personality.
+   * All personalities strictly preserve accuracy (never sacrifice > maxTieCp for style).
    */
-  function createPersona(elo) {
+  const PERSONA_PROFILES = Object.freeze({
+    positional: Object.freeze({
+      style: 'positional',
+      maxTieCp: 28,
+      weights: Object.freeze({
+        kingSafety: 1.0, structure: 1.1, activity: 0.85, center: 0.65,
+        safeExchange: 0.70, recapture: 0.65, tactical: 0.35, check: 0.25,
+        kingPressure: 0.25, promotion: 0.85, development: 0.70
+      })
+    }),
+    tactical: Object.freeze({
+      style: 'tactical',
+      maxTieCp: 32,
+      weights: Object.freeze({
+        kingSafety: 0.75, structure: 0.35, activity: 0.55, center: 0.35,
+        safeExchange: 0.80, recapture: 0.65, tactical: 1.25, check: 0.65,
+        kingPressure: 0.65, promotion: 1.05, development: 0.45
+      })
+    }),
+    aggressive: Object.freeze({
+      style: 'aggressive',
+      maxTieCp: 30,
+      weights: Object.freeze({
+        kingSafety: 0.65, structure: 0.30, activity: 0.80, center: 0.60,
+        safeExchange: 0.55, recapture: 0.55, tactical: 0.90, check: 0.85,
+        kingPressure: 1.15, promotion: 0.90, development: 0.60
+      })
+    }),
+    balanced: Object.freeze({
+      style: 'balanced',
+      maxTieCp: 25,
+      weights: Object.freeze({
+        kingSafety: 0.85, structure: 0.65, activity: 0.65, center: 0.45,
+        safeExchange: 0.65, recapture: 0.65, tactical: 0.70, check: 0.45,
+        kingPressure: 0.55, promotion: 0.90, development: 0.55
+      })
+    })
+  });
+
+  /**
+   * Deterministic profile derived from Elo tier or explicit override (no random style flips).
+   */
+  function createPersona(elo, styleOverride = null) {
     const e = Number.isFinite(Number(elo)) ? Number(elo) : 1300;
     const t = Math.max(0, Math.min(1, (e - 400) / 2400));
-    const style = e >= 2200 ? 'tactical' : (e >= 1600 ? 'positional' : (e >= 1000 ? 'balanced' : 'balanced'));
+    const validOverride = styleOverride && PERSONA_PROFILES[styleOverride] ? styleOverride : null;
+    const style = validOverride || (e >= 2200 ? 'tactical' : (e >= 1600 ? 'positional' : (e >= 1200 ? 'balanced' : 'balanced')));
+    const profile = PERSONA_PROFILES[style] || PERSONA_PROFILES.balanced;
     return {
       blunderRate: 0,
       inaccuracyRate: 0,
-      style,
-      aggression: 0.40 + t * 0.25,
+      style: profile.style,
+      maxTieCp: profile.maxTieCp,
+      weights: profile.weights,
+      aggression: style === 'aggressive' ? 0.85 : (0.40 + t * 0.25),
       speed: 0.85 + t * 0.25,
       variety: 0,
       timeConsistency: 1.0
@@ -2087,6 +2204,266 @@
       if (score >= 0.62) return 'complex';
       if (score >= 0.36) return 'moderate';
       return 'simple';
+    }
+
+    _classifyPositionType(level, tacticsSummary, capturesCount, checksCount, inCheck, hasMateThreat) {
+      if (level === 'forced') return 'forced';
+      if (level === 'critical' || inCheck || hasMateThreat) return 'critical';
+      if (
+        level === 'complex' ||
+        (tacticsSummary && (tacticsSummary.pins > 0 || tacticsSummary.skewers > 0 || tacticsSummary.hangingPieces > 0)) ||
+        checksCount >= 2 || capturesCount >= 4
+      ) return 'tactical';
+      return 'quiet';
+    }
+
+    _pieceColor(p) { return p ? (p === p.toUpperCase() ? 'w' : 'b') : null; }
+    _pieceType(p) { return p ? p.toLowerCase() : null; }
+
+    _detectPinsAndSkewers(map, turn) {
+      const opp = turn === 'w' ? 'b' : 'w';
+      const dirs = [[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]];
+      let pins = 0;
+      let skewers = 0;
+      const pinnedSquares = new Set();
+
+      for (const k of Object.keys(map || {})) {
+        const sq = Number(k);
+        const p = map[sq];
+        if (!p || this._pieceColor(p) !== opp) continue;
+        const pt = this._pieceType(p);
+        if (pt !== 'r' && pt !== 'b' && pt !== 'q') continue;
+        const sf = sq % 8;
+        const sr = Math.floor(sq / 8);
+
+        for (const [df, dr] of dirs) {
+          const isDiag = df !== 0 && dr !== 0;
+          if (pt === 'r' && isDiag) continue;
+          if (pt === 'b' && !isDiag) continue;
+
+          let f = sf + df, r = sr + dr;
+          const linePieces = [];
+          while (f >= 0 && f <= 7 && r >= 0 && r <= 7) {
+            const idx = r * 8 + f;
+            const tp = map[idx];
+            if (tp) {
+              linePieces.push({ sq: idx, piece: tp, color: this._pieceColor(tp), type: this._pieceType(tp) });
+              if (linePieces.length === 2) break;
+            }
+            f += df; r += dr;
+          }
+          if (linePieces.length === 2 && linePieces[0].color === turn && linePieces[1].color === turn) {
+            const v0 = PIECE_VALUES[linePieces[0].type] || 100;
+            const v1 = PIECE_VALUES[linePieces[1].type] || 100;
+            if (v1 > v0 && (linePieces[1].type === 'k' || linePieces[1].type === 'q' || linePieces[1].type === 'r')) {
+              pins++;
+              pinnedSquares.add(linePieces[0].sq);
+            } else if (v0 > v1 && (linePieces[0].type === 'k' || linePieces[0].type === 'q' || linePieces[0].type === 'r')) {
+              skewers++;
+            }
+          }
+        }
+      }
+      return { pins, skewers, pinnedSquares };
+    }
+
+    _detectForkByMove(map, toSq, movedType, turn) {
+      if (!movedType || toSq < 0) return 0;
+      const opp = turn === 'w' ? 'b' : 'w';
+      const tf = toSq % 8, tr = Math.floor(toSq / 8);
+      const attacks = [];
+
+      const pushIfOpp = (f, r) => {
+        if (f < 0 || f > 7 || r < 0 || r > 7) return;
+        const p = map[r * 8 + f];
+        if (p && this._pieceColor(p) === opp) {
+          const val = PIECE_VALUES[this._pieceType(p)] || 100;
+          if (val >= (PIECE_VALUES[movedType] || 100) || this._pieceType(p) === 'k' || val >= 320) {
+            attacks.push(val);
+          }
+        }
+      };
+
+      if (movedType === 'n') {
+        for (const [df, dr] of [[1,2],[2,1],[-1,2],[-2,1],[1,-2],[2,-1],[-1,-2],[-2,-1]]) pushIfOpp(tf + df, tr + dr);
+      } else if (movedType === 'p') {
+        const dir = turn === 'w' ? 1 : -1;
+        pushIfOpp(tf - 1, tr + dir);
+        pushIfOpp(tf + 1, tr + dir);
+      } else if (movedType === 'b' || movedType === 'r' || movedType === 'q') {
+        const dirs = [];
+        if (movedType !== 'b') dirs.push([1,0],[-1,0],[0,1],[0,-1]);
+        if (movedType !== 'r') dirs.push([1,1],[1,-1],[-1,1],[-1,-1]);
+        for (const [df, dr] of dirs) {
+          let f = tf + df, r = tr + dr;
+          while (f >= 0 && f <= 7 && r >= 0 && r <= 7) {
+            const p = map[r * 8 + f];
+            if (p) {
+              if (this._pieceColor(p) === opp) pushIfOpp(f, r);
+              break;
+            }
+            f += df; r += dr;
+          }
+        }
+      }
+      return attacks.length >= 2 ? attacks.length : 0;
+    }
+
+    _detectDiscoveredAttack(map, fromSq, toSq, turn) {
+      const opp = turn === 'w' ? 'b' : 'w';
+      const ff = fromSq % 8, fr = Math.floor(fromSq / 8);
+      const dirs = [[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]];
+      for (const [df, dr] of dirs) {
+        const isDiag = df !== 0 && dr !== 0;
+        // Look behind fromSq for a friendly slider
+        let bf = ff - df, br = fr - dr;
+        let slider = null;
+        while (bf >= 0 && bf <= 7 && br >= 0 && br <= 7) {
+          const p = map[br * 8 + bf];
+          if (p) {
+            if (this._pieceColor(p) === turn) {
+              const pt = this._pieceType(p);
+              if (pt === 'q' || (pt === 'r' && !isDiag) || (pt === 'b' && isDiag)) slider = p;
+            }
+            break;
+          }
+          bf -= df; br -= dr;
+        }
+        if (!slider) continue;
+        // Look ahead of fromSq for high-value enemy target
+        let af = ff + df, ar = fr + dr;
+        while (af >= 0 && af <= 7 && ar >= 0 && ar <= 7) {
+          const idx = ar * 8 + af;
+          if (idx === toSq) break; // Still blocking the line
+          const p = map[idx];
+          if (p) {
+            if (this._pieceColor(p) === opp) {
+              const pt = this._pieceType(p);
+              if (pt === 'k' || pt === 'q' || pt === 'r') return true;
+            }
+            break;
+          }
+          af += df; ar += dr;
+        }
+      }
+      return false;
+    }
+
+    _detectPawnStructure(map, turn) {
+      const myPawn = turn === 'w' ? 'P' : 'p';
+      const oppPawn = turn === 'w' ? 'p' : 'P';
+      const myFiles = Array(8).fill(0);
+      const myRanksByFile = Array.from({ length: 8 }, () => []);
+      const oppRanksByFile = Array.from({ length: 8 }, () => []);
+      let centerPawns = 0;
+
+      for (const k of Object.keys(map || {})) {
+        const sq = Number(k);
+        const p = map[sq];
+        const f = sq % 8, r = Math.floor(sq / 8);
+        if (p === myPawn) {
+          myFiles[f]++;
+          myRanksByFile[f].push(r);
+          if ((f === 3 || f === 4) && (r >= 2 && r <= 5)) centerPawns++;
+        } else if (p === oppPawn) {
+          oppRanksByFile[f].push(r);
+        }
+      }
+
+      let doubled = 0, isolated = 0, passed = 0;
+      for (let f = 0; f < 8; f++) {
+        if (myFiles[f] > 1) doubled += myFiles[f] - 1;
+        if (myFiles[f] > 0) {
+          const hasLeft = f > 0 && myFiles[f - 1] > 0;
+          const hasRight = f < 7 && myFiles[f + 1] > 0;
+          if (!hasLeft && !hasRight) isolated += myFiles[f];
+          for (const r of myRanksByFile[f]) {
+            let blocked = false;
+            for (let df = -1; df <= 1; df++) {
+              const nf = f + df;
+              if (nf < 0 || nf > 7) continue;
+              for (const or of oppRanksByFile[nf]) {
+                if ((turn === 'w' && or > r) || (turn === 'b' && or < r)) { blocked = true; break; }
+              }
+              if (blocked) break;
+            }
+            if (!blocked) passed++;
+          }
+        }
+      }
+      return { doubled, isolated, passed, centerPawns };
+    }
+
+    _computeActivityAndPressure(map, turn, legalVerbose, oppKingSq) {
+      let bishops = 0;
+      let rookOpenFiles = 0;
+      let rooksOnSeventh = 0;
+      let kingZonePressure = 0;
+      const myPawn = turn === 'w' ? 'P' : 'p';
+      const myRook = turn === 'w' ? 'R' : 'r';
+      const myBishop = turn === 'w' ? 'B' : 'b';
+      const okf = oppKingSq >= 0 ? oppKingSq % 8 : -1;
+      const okr = oppKingSq >= 0 ? Math.floor(oppKingSq / 8) : -1;
+
+      const pawnFiles = new Set();
+      for (const k of Object.keys(map || {})) {
+        const sq = Number(k);
+        if (map[sq] === myPawn) pawnFiles.add(sq % 8);
+      }
+
+      for (const k of Object.keys(map || {})) {
+        const sq = Number(k);
+        const p = map[sq];
+        if (p === myBishop) bishops++;
+        else if (p === myRook) {
+          const f = sq % 8, r = Math.floor(sq / 8);
+          if (!pawnFiles.has(f)) rookOpenFiles++;
+          if ((turn === 'w' && r === 6) || (turn === 'b' && r === 1)) rooksOnSeventh++;
+        }
+      }
+
+      if (okf >= 0 && Array.isArray(legalVerbose)) {
+        for (const mv of legalVerbose) {
+          const tf = mv.to.charCodeAt(0) - 97;
+          const tr = mv.to.charCodeAt(1) - 49;
+          if (Math.abs(tf - okf) <= 1 && Math.abs(tr - okr) <= 1) kingZonePressure++;
+        }
+      }
+
+      return {
+        bishopPair: bishops >= 2,
+        rookOpenFiles,
+        rooksOnSeventh,
+        kingZonePressure,
+        mobility: Array.isArray(legalVerbose) ? legalVerbose.length : 0
+      };
+    }
+
+    evaluateFollowUp(fen, uci) {
+      if (!this._core || !this._core.isReady() || !fen || !uci) return { safe: true, worstReplyCp: 0 };
+      const inst = this._core._createInstance(fen);
+      if (!inst) return { safe: true, worstReplyCp: 0 };
+      try {
+        const applied = inst.move({
+          from: uci.slice(0, 2),
+          to: uci.slice(2, 4),
+          promotion: uci.length > 4 ? uci[4] : undefined
+        });
+        if (!applied) return { safe: false, worstReplyCp: -1000 };
+        const replies = inst.moves({ verbose: true }) || [];
+        let worstSwing = 0;
+        for (let i = 0; i < replies.length; i++) {
+          const r = replies[i];
+          if (r.san && r.san.includes('#')) return { safe: false, worstReplyCp: -9900 };
+          if (r.captured) {
+            const swing = (PIECE_VALUES[r.captured] || 100) - (PIECE_VALUES[r.piece] || 100);
+            if (swing > worstSwing) worstSwing = swing;
+          }
+        }
+        return { safe: worstSwing < 220, worstReplyCp: -worstSwing };
+      } catch (_) {
+        return { safe: true, worstReplyCp: 0 };
+      }
     }
 
     _computeKingSafetyMetrics(map, turn) {
@@ -2189,8 +2566,20 @@
         }
       }
 
+      const pinSkewer = this._detectPinsAndSkewers(map, turn);
+      const pawnStructure = this._detectPawnStructure(map, turn);
+      const activity = this._computeActivityAndPressure(map, turn, legalVerbose, oppKingSafety.kingSq);
+      const tactics = {
+        pins: pinSkewer.pins,
+        skewers: pinSkewer.skewers,
+        pinnedSquares: pinSkewer.pinnedSquares,
+        hangingPieces: favorableCaptures
+      };
+      if (pinSkewer.pins > 0 || pinSkewer.skewers > 0) score += 0.08;
+
       score = isForced ? 0 : Math.max(0, Math.min(1, score));
       const level = this._classifyLevel(score, isForced, status.inCheck, hasMateThreat, evalGapCp);
+      const positionType = this._classifyPositionType(level, tactics, capturesCount, checksCount, status.inCheck, hasMateThreat);
 
       return {
         phase,
@@ -2203,6 +2592,9 @@
         inCheck: Boolean(status.inCheck),
         kingSafety,
         oppKingSafety,
+        tactics,
+        pawnStructure,
+        activity,
         capturesCount,
         favorableCaptures,
         checksCount,
@@ -2216,7 +2608,8 @@
         verboseByUci,
         lastTargetSq,
         complexityScore: score,
-        level
+        level,
+        positionType
       };
     }
 
@@ -2249,6 +2642,17 @@
           : 0;
         const isSafeExchange = isCapture && captureGain >= 0;
 
+        const fromIdx = (fromSq.charCodeAt(1) - 49) * 8 + (fromSq.charCodeAt(0) - 97);
+        const toIdx = (toSq.charCodeAt(1) - 49) * 8 + (toSq.charCodeAt(0) - 97);
+        const forkTargets = mv ? this._detectForkByMove(map, toIdx, mv.piece, mv.color) : 0;
+        const isDiscovered = mv ? this._detectDiscoveredAttack(map, fromIdx, toIdx, mv.color) : false;
+        const okSq = context && context.oppKingSafety ? context.oppKingSafety.kingSq : -1;
+        const isKingPressure = Boolean(
+          okSq >= 0 &&
+          Math.abs((toIdx % 8) - (okSq % 8)) <= 2 &&
+          Math.abs(Math.floor(toIdx / 8) - Math.floor(okSq / 8)) <= 2
+        );
+
         return {
           line: { ...l, win },
           uci,
@@ -2256,7 +2660,7 @@
           win,
           drop: Math.max(0, bestWin - win),
           cpLoss: Math.max(0, bestCp - (Number(l.cp) || 0)),
-          tactical: isCapture || isCheck || isPromotion,
+          tactical: isCapture || isCheck || isPromotion || forkTargets >= 2 || isDiscovered,
           isCapture,
           isSafeExchange,
           isRecapture,
@@ -2266,6 +2670,10 @@
           isCastling,
           isCenterControl,
           isKingWalkEarly,
+          isFork: forkTargets >= 2,
+          forkTargets,
+          isDiscovered,
+          isKingPressure,
           captureGain,
           san: mv ? mv.san : uci
         };
@@ -2427,7 +2835,7 @@
 
       // Forced moves and critically low time return immediately for responsiveness
       if (context && context.isForced) return 0;
-      if (hasClock && clockSeconds <= 10 && inc < 2) return 0;
+      if (hasClock && (clockSeconds <= 5 || (clockSeconds <= 10 && inc < 2))) return 0;
 
       // Modest functional pacing proportional to complexity & remaining time budget
       const baseMsByLevel = {
@@ -2486,7 +2894,7 @@
       this._activeController = null;
       this._inFlight = false;
       this._inFlightFen = null;
-      this._persona = createPersona(settingsManager.get().elo);
+      this._persona = createPersona(settingsManager.get().elo, settingsManager.get().personality !== 'AUTO' ? settingsManager.get().personality : null);
       this._recentTimes = [];
       this._retryCount = 0;
       this._retryFen = null;
@@ -2531,9 +2939,18 @@
       this.cancelActive();
     }
 
-    updatePersona(elo) {
-      this._persona = createPersona(elo);
+    updatePersona(elo, styleOverride = null) {
+      const cfgStyle = styleOverride !== null ? styleOverride : (this._settings.get().personality !== 'AUTO' ? this._settings.get().personality : null);
+      this._persona = createPersona(elo, cfgStyle);
       this._decisionMemory.clear();
+    }
+
+    setPersonality(style) {
+      const valid = ['AUTO', 'positional', 'tactical', 'aggressive', 'balanced'];
+      if (!valid.includes(style)) return false;
+      this._settings.update({ personality: style });
+      this.updatePersona(this._settings.get().elo, style === 'AUTO' ? null : style);
+      return true;
     }
 
     canRetry(fen) { return this._retryFen !== fen || Date.now() >= this._nextRetryAt; }
@@ -2576,12 +2993,15 @@
      */
     _pickMove(lines, map, context = null, fen = null, sourceDepth = 0, sourceName = '') {
       if (!Array.isArray(lines) || !lines.length) return null;
-      if (lines.length === 1) return lines[0];
+      const cloned = lines.map(l => ({ ...l, win: typeof l.win === 'number' ? l.win : winProb(l.cp || 0) }));
+      if (cloned.length === 1) return cloned[0];
 
-      lines.forEach(l => { if (typeof l.win !== 'number') l.win = winProb(l.cp || 0); });
-      const ctx = context || this._contextAnalyzer.analyzePosition(fen, map, null, lines);
-      const enriched = this._contextAnalyzer.enrichCandidates(lines, ctx, map);
+      const ctx = context || this._contextAnalyzer.analyzePosition(fen, map, null, cloned);
+      const enriched = this._contextAnalyzer.enrichCandidates(cloned, ctx, map);
       const best = enriched[0];
+      const persona = this._persona || createPersona(this._settings.get().elo);
+      const w = persona.weights || PERSONA_PROFILES.balanced.weights;
+      const maxTieCp = Number.isFinite(persona.maxTieCp) ? persona.maxTieCp : 28;
 
       // 1) Forced single legal move
       if (ctx.isForced) return best.line;
@@ -2598,42 +3018,54 @@
         if (match) {
           const depthImproved = sourceDepth >= (prev.depth || 0) + 3;
           const cpDiff = (Number(best.line.cp) || 0) - (Number(match.line.cp) || 0);
-          const sameTierSwitchThreshold = prev.source && sourceName && prev.source !== sourceName ? 40 : 30;
-          if (!depthImproved && cpDiff < sameTierSwitchThreshold && match.drop <= 2.5) {
+          const sameTierSwitchThreshold = prev.source && sourceName && prev.source !== sourceName ? 38 : 28;
+          if (!depthImproved && cpDiff < sameTierSwitchThreshold && match.drop <= 2.2) {
             return match.line;
           }
         }
       }
 
       // 4) In check or critical danger: pick highest-evaluated safe legal move strictly
-      if (ctx.inCheck || ctx.hasMateThreat || best.line.cp <= -300) {
+      if (ctx.inCheck || ctx.hasMateThreat || ctx.positionType === 'critical' || best.line.cp <= -300) {
         return best.line;
       }
 
-      // 5) Clear best move (material/tactical edge >= 35 cp): follow best evaluation
-      if (enriched[1] && enriched[1].cpLoss >= 35) {
+      // 5) Clear best move: follow best evaluation without sacrificing accuracy for style
+      if (enriched[1] && enriched[1].cpLoss > maxTieCp) {
         return best.line;
       }
 
-      // 6) Near-equal candidates (within <= 35 cp of top move): break ties deterministically
-      //    using king safety, threats, favorable exchanges, and phase principles.
-      const tieBand = enriched.filter(c => c.cpLoss <= 35 && c.drop <= 2.5);
+      // 6) Near-equal candidates (within <= maxTieCp): apply deterministic personality weights
+      //    over king safety, tactics (fork/discovered/check), structure, activity & safe exchanges.
+      const tieBand = enriched.filter(c => c.cpLoss <= maxTieCp && c.drop <= 2.5);
       if (tieBand.length <= 1) return best.line;
 
       let chosen = tieBand[0];
       let bestScore = -Infinity;
+      const isShallow = sourceDepth > 0 && sourceDepth <= 6;
+
       for (let i = 0; i < tieBand.length; i++) {
         const c = tieBand[i];
         let bonus = 0;
-        if (c.isCastling && ctx.kingSafety && !ctx.kingSafety.castled) bonus += 0.90;
-        if (c.isKingWalkEarly) bonus -= 0.70;
-        if (c.isRecapture && c.cpLoss <= 25) bonus += 0.65;
-        if (c.isSafeExchange && c.captureGain > 0) bonus += 0.55;
-        if (c.isCheck && c.cpLoss <= 25) bonus += 0.35;
-        if (c.isPromotion) bonus += 0.80;
-        if (c.isDeveloping) bonus += 0.50;
-        if (c.isCenterControl) bonus += 0.30;
-        // Slight stability bias toward engine's own top rank
+        if (c.isCastling && ctx.kingSafety && !ctx.kingSafety.castled) bonus += 0.90 * w.kingSafety;
+        if (c.isKingWalkEarly) bonus -= 0.70 * w.kingSafety;
+        if (c.isRecapture && c.cpLoss <= 25) bonus += 0.60 * w.recapture;
+        if (c.isSafeExchange && c.captureGain > 0) bonus += 0.55 * w.safeExchange;
+        if (c.isFork) bonus += 0.65 * w.tactical;
+        if (c.isDiscovered) bonus += 0.60 * w.tactical;
+        if (c.isCheck && c.cpLoss <= 25) bonus += 0.35 * w.check;
+        if (c.isKingPressure) bonus += 0.35 * w.kingPressure;
+        if (c.isPromotion) bonus += 0.80 * w.promotion;
+        if (c.isDeveloping) bonus += 0.50 * w.development;
+        if (c.isCenterControl) bonus += 0.30 * w.center;
+        if (ctx.pawnStructure && ctx.pawnStructure.passed > 0 && c.isPromotion) bonus += 0.25 * w.structure;
+
+        // Multi-step safety check only when engine search is shallow
+        if (isShallow && fen) {
+          const fu = this._contextAnalyzer.evaluateFollowUp(fen, c.uci);
+          if (!fu.safe) bonus -= 2.0;
+        }
+
         const rankPenalty = c.idx * 0.08;
         const evalPenalty = c.cpLoss * 0.015;
         const composite = c.win + bonus - rankPenalty - evalPenalty;
@@ -2808,6 +3240,7 @@
       this._enabled = false;
       this._busy = false;
       this._busyToken = 0;
+      this._busyTimer = 0;
       this._activeToken = 0;
       this._lastFen = null;
       this._lastAt = 0;
@@ -2832,11 +3265,13 @@
     cancelPending() {
       this._activeToken++;
       this._inFlightFen = null;
+      if (this._busyTimer) { this._cleanup.clearTimeout(this._busyTimer); this._busyTimer = 0; }
       this._busy = false;
       this._busyToken = 0;
     }
 
     reset() {
+      if (this._busyTimer) { this._cleanup.clearTimeout(this._busyTimer); this._busyTimer = 0; }
       this._busy = false;
       this._busyToken = 0;
       this._lastFen = null;
@@ -3107,7 +3542,7 @@
       this._dispatch(pageDoc,   'mouseup',   fp);
       this._dispatch(pageWin,   'mouseup',   fp);
       this._dispatch(releaseEl, 'click', { clientX: tx, clientY: ty, button: 0 });
-      await this._sleep(fast ? 20 + Math.random() * 20 : 28 + Math.random() * 32);
+      await this._sleep(fast ? 20 : 32);
 
       return true;
     }
@@ -3128,7 +3563,7 @@
         const p = { clientX: x, clientY: y, button: 0 };
         this._dispatch(el, 'pointerdown', { ...p, buttons: 1, which: 1 });
         this._dispatch(el, 'mousedown',   { ...p, buttons: 1, which: 1 });
-        await this._sleep(fast ? 18 + Math.random() * 22 : 28 + Math.random() * 42);
+        await this._sleep(fast ? 20 : 32);
         this._dispatch(el, 'pointerup', { ...p, buttons: 0, which: 1 });
         this._dispatch(el, 'mouseup',   { ...p, buttons: 0, which: 1 });
         this._dispatch(el, 'click', p);
@@ -3136,9 +3571,9 @@
 
       if (this._isStale(token, expectedPlacement)) return false;
       await clickOn(fromEl, fromCoords.x, fromCoords.y);
-      await this._sleep(fast ? 75 + Math.random() * 90 : 140 + Math.random() * 190);
+      await this._sleep(fast ? 80 : 120);
       await clickOn(toEl, toCoords.x, toCoords.y);
-      await this._sleep(fast ? 35 : 55 + Math.random() * 45);
+      await this._sleep(fast ? 35 : 60);
       return true;
     }
 
@@ -3340,7 +3775,7 @@
         if (this._isStale(token, expectedPlacement)) return false;
 
         // Strategy 2: click-to-move fallback
-        await this._sleep(turbo ? 20 : (60 + Math.random() * 80));
+        await this._sleep(turbo ? 20 : 75);
         await this._clickMove(from, to, token, expectedPlacement, turbo ? 1 : clockSeconds);
         await this._sleep(turbo ? 35 : 140);
 
@@ -3382,12 +3817,14 @@
         }
         if (this._busyToken === token) {
           const releaseToken = token;
-          this._cleanup.setTimeout(() => {
+          if (this._busyTimer) this._cleanup.clearTimeout(this._busyTimer);
+          this._busyTimer = this._cleanup.setTimeout(() => {
+            this._busyTimer = 0;
             if (this._busyToken === releaseToken) {
               this._busy = false;
               this._busyToken = 0;
             }
-          }, turbo ? 35 : 180);
+          }, turbo ? 35 : 160);
         }
       }
     }
@@ -3886,10 +4323,10 @@
       }
       if (metricsEl) {
         const t1 = summary.top1Pct !== null ? `${summary.top1Pct}%` : '—';
-        const acpl = summary.acpl !== null ? `${summary.acpl} cp` : '—';
+        const acpl = summary.acpl !== null ? `${summary.acpl}cp` : '—';
+        const bld = summary.blunderRatePct !== null ? `${summary.blunderRatePct}%` : '—';
         const cv = summary.timeCv !== null ? `${Math.round(summary.timeCv * 100)}%` : '—';
-        const t3 = summary.top3Pct !== null ? `${summary.top3Pct}%` : '—';
-        metricsEl.innerHTML = `<span>T1: ${t1}</span><span>T3: ${t3}</span><span>ACPL: ${acpl}</span><span>CV: ${cv}</span>`;
+        metricsEl.innerHTML = `<span>T1: ${t1}</span><span>ACPL: ${acpl}</span><span>Bld: ${bld}</span><span>CV: ${cv}</span>`;
       }
     }
 
@@ -3931,14 +4368,16 @@
       btn.style.border = on ? '1px solid rgba(74,222,128,.38)' : '1px solid rgba(255,255,255,.15)';
     }
 
-    updateAutoMoveButton() {
+    updateAutoMoveButton(statusOverride = null) {
       const btn = this._popup.querySelector('#cv-automove-btn');
       if (!btn) return;
       const on = this._settings.get().autoMove;
-      btn.textContent = on ? 'Auto: ON' : 'Auto: OFF';
-      btn.style.background = on ? 'rgba(74,222,128,.16)' : 'rgba(255,255,255,.08)';
-      btn.style.color = on ? '#4ade80' : '#94a3b8';
-      btn.style.border = on ? '1px solid rgba(74,222,128,.38)' : '1px solid rgba(255,255,255,.15)';
+      const label = statusOverride || (on ? 'Auto: ON' : 'Auto: OFF');
+      const isErr = statusOverride === 'Auto: ERR';
+      btn.textContent = label;
+      btn.style.background = isErr ? 'rgba(248,113,113,.18)' : (on ? 'rgba(74,222,128,.16)' : 'rgba(255,255,255,.08)');
+      btn.style.color = isErr ? '#f87171' : (on ? '#4ade80' : '#94a3b8');
+      btn.style.border = isErr ? '1px solid rgba(248,113,113,.40)' : (on ? '1px solid rgba(74,222,128,.38)' : '1px solid rgba(255,255,255,.15)');
     }
 
     updateAutoPlayButton() {
@@ -4359,7 +4798,7 @@
   const autoMove = new AutoMoveController(boardDetector, chessCore, settings, cleanup, errors, {
     onAutoDisabled: () => {
       settings.update({ autoMove: false });
-      ui.updateAutoMoveButton();
+      ui.updateAutoMoveButton('Auto: ERR');
       ui.setStatus('Auto Move off (gagal 10×)');
     }
   });
@@ -4681,8 +5120,22 @@
       return;
     }
 
+    // Re-check game state after async analysis so stale AutoMove never fires after game end
+    const postGameRes = boardDetector.detectGameResult();
+    if (postGameRes && postGameRes.over) {
+      autoMove.cancelPending();
+      ui.clearArrows();
+      ui.setStatus(postGameRes.label);
+      return;
+    }
+
     // Re-validate recommended moves against the current live FEN before rendering arrows
     const liveFen = fenManager.getCurrentFen();
+    if (liveFen && chessCore.getGameStatus(liveFen).gameOver) {
+      autoMove.cancelPending();
+      ui.clearArrows();
+      return;
+    }
     const finalMoves = liveFen ? chessCore.filterLegalMoves(liveFen, result.moves) : result.moves;
     if (!finalMoves.length) {
       lastAnalyzedPlacement = null;
@@ -4713,15 +5166,23 @@
     debounceTimer = cleanup.setTimeout(() => processBoard(false), wait);
   }
 
+  let _observedBoardEl = null;
+  let _boardObserver = null;
+
   function attachBoardObserver() {
     const bd = boardDetector.getBoard();
-    if (bd && typeof window.MutationObserver === 'function') {
-      try {
-        const mo = new window.MutationObserver(scheduleDebouncedCheck);
-        mo.observe(bd, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style'] });
-        cleanup.trackObserver(mo);
-      } catch (e) { errors.capture('MUTATION_OBSERVER', e); }
+    if (!bd || bd === _observedBoardEl || typeof window.MutationObserver !== 'function') return;
+    if (_boardObserver) {
+      cleanup.unregisterObserver(_boardObserver);
+      _boardObserver = null;
     }
+    try {
+      const mo = new window.MutationObserver(scheduleDebouncedCheck);
+      mo.observe(bd, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style'] });
+      cleanup.trackObserver(mo);
+      _boardObserver = mo;
+      _observedBoardEl = bd;
+    } catch (e) { errors.capture('MUTATION_OBSERVER', e); }
   }
 
   function startHeartbeat() {
@@ -4729,7 +5190,10 @@
     const step = () => {
       if (cleanup.stopped) return;
       tickNum++;
-      if (tickNum % 3 === 0) ui.updateProfile(boardDetector.detectProfile());
+      if (tickNum % 3 === 0) {
+        ui.updateProfile(boardDetector.detectProfile());
+        attachBoardObserver();
+      }
       processBoard(false);
       const turboMode = !settings.get().humanTiming;
       const clk = boardDetector.readMyClockSeconds();
@@ -4780,8 +5244,13 @@
   ensureChessJs();
 
   window.__cv = {
-    version: '3.0.1',
+    version: '3.1.0',
     stop,
+    setPersonality: (style) => {
+      const ok = analysisManager.setPersonality(style);
+      if (ok) ui.updatePersona(analysisManager.getPersona());
+      return ok;
+    },
     getState: () => ({
       paused,
       fen: fenManager.getCurrentFen(),
