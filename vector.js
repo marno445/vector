@@ -852,8 +852,8 @@
           '.game-over-buttons-component'
         ];
         const excludeRe = /tanding ulang|rematch|ulasan|review|bagikan|share|analisis|analysis|batal|cancel|tutup|close/i;
-        const newGameRe = /(Baru|new|main lagi|play again)/i;
-        const timeCtrlRe = /\d+\s*(\+\s*\d+|min|mnt|sec|detik|jam|hr|m)/i;
+        const newGameRe = /(baru|new|main lagi|play again)/i;
+        const timeCtrlRe = /\d+\s*(\+\s*\d+|min|menit|sec|detik|jam|hr|m)/i;
 
         for (const mSel of modalSelectors) {
           const modals = document.querySelectorAll(mSel);
@@ -1531,8 +1531,39 @@
     }
   }
 
+  class LocalStockfishAdapter {
+    constructor(baseUrl = 'http://127.0.0.1:8787') {
+      this.name = 'LocalStockfish';
+      this.baseUrl = baseUrl;
+    }
+    async query(fen, signal, timeoutMs = 900, options = {}) {
+      const fastMode = Boolean(options && options.fastMode);
+      const movetime = fastMode ? 85 : 170;
+      const elo = (options && Number.isFinite(Number(options.elo))) ? Math.round(Number(options.elo)) : '';
+      const url = `${this.baseUrl}/eval?fen=${encodeURIComponent(fen)}&multipv=3&movetime=${movetime}` + (elo ? `&elo=${elo}` : '');
+      let res;
+      try { res = await fetchWithTimeout(url, timeoutMs, signal); } catch (e) {
+        if (signal && signal.aborted) throw new DOMException('aborted', 'AbortError');
+        if (e && e.name === 'AbortError') throw new EngineError('TIMEOUT', 'LocalStockfish timeout');
+        throw new EngineError('NETWORK', e.message || 'LocalStockfish offline');
+      }
+      if (!res.ok) throw new EngineError('HTTP_ERROR', `LocalStockfish HTTP ${res.status}`, { status: res.status });
+      let json;
+      try { json = await res.json(); } catch (_) { throw new EngineError('INVALID_RESPONSE', 'LocalStockfish invalid JSON'); }
+      if (!json || !Array.isArray(json.moves) || !json.moves.length) {
+        throw new EngineError('EMPTY_RESPONSE', 'LocalStockfish empty moves');
+      }
+      const moves = json.moves
+        .filter(m => m && isValidUciString(m.move) && Number.isFinite(Number(m.cp)))
+        .map(m => ({ move: m.move.toLowerCase(), cp: Number(m.cp) }));
+      if (!moves.length) throw new EngineError('INVALID_RESPONSE', 'LocalStockfish invalid moves');
+      return { source: this.name, depth: Number(json.depth) || 10, moves };
+    }
+  }
+
   class EngineManager {
     constructor() {
+      this._localSf = new LocalStockfishAdapter('http://127.0.0.1:8787');
       this._chessDb = new ChessDbAdapter();
       this._lichess = new LichessCloudEvalAdapter(3);
       this._stockfishOnline = new StockfishOnlineAdapter(12);
@@ -1594,6 +1625,27 @@
       this._lastQueriedFen = fen;
       this.connectionState = 'connecting';
       this.lastError = null;
+
+      // 0-delay priority: local Termux Stockfish API (http://127.0.0.1:8787)
+      if (!this._isCoolingDown(this._localSf.name)) {
+        try {
+          const sfRes = await this._localSf.query(fen, signal, options && options.fastMode ? 750 : 1200, options);
+          if (sfRes && sfRes.moves && sfRes.moves.length) {
+            this._recordSuccess(this._localSf.name);
+            this.connectionState = 'online';
+            this.lastSource = sfRes.source;
+            this.lastDepth = sfRes.depth || 10;
+            this.lastLatency = Date.now() - t0;
+            return sfRes;
+          }
+        } catch (err) {
+          if (signal && signal.aborted) throw new DOMException('aborted', 'AbortError');
+          // Brief cooldown so we don't stall every move if local server isn't running
+          const streak = (this._failStreak.get(this._localSf.name) || 0) + 1;
+          this._failStreak.set(this._localSf.name, streak);
+          this._cooldownUntil.set(this._localSf.name, Date.now() + (streak >= 2 ? 12000 : 4000));
+        }
+      }
 
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         const fb = this._tryLocalFallback(t0, 'Offline');
@@ -1912,7 +1964,7 @@
             onStatus(thinkMsgs[Math.floor(Math.random() * thinkMsgs.length)]);
           }
           // Call API immediately with zero artificial pre-delay (overlaps network latency with thinking time)
-          const res = await this._engine.query(fen, controller.signal, { fastMode });
+          const res = await this._engine.query(fen, controller.signal, { fastMode, elo: cfg.elo });
           if (myToken !== this._token || this._cleanup.stopped) return { ok: false, stale: true, moves: [] };
           const legal = this._core.filterLegalMoves(fen, res.moves);
           if (!legal.length) {
