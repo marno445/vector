@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VECTOR Chess Analyzer (Local Stockfish)
 // @namespace    vector-chess-local
-// @version      3.1.0
+// @version      3.1.1
 // @description  Chess analysis overlay with Advanced Natural Behavior Engine, Local Stockfish (127.0.0.1:8787), Auto Move, and Auto Play
 // @match        https://www.chess.com/*
 // @match        https://chess.com/*
@@ -84,6 +84,9 @@
     humanTiming: true,
     autoMove: false,
     autoPlay: false,
+    autoMoveVariety: true,
+    autoMoveAltChance: 0.28,
+    autoMoveMaxWinDrop: 10,
     personality: 'AUTO'
   });
 
@@ -319,6 +322,9 @@
       if (patch.humanTiming !== undefined) next.humanTiming = Boolean(patch.humanTiming);
       if (patch.autoMove !== undefined) next.autoMove = Boolean(patch.autoMove);
       if (patch.autoPlay !== undefined) next.autoPlay = Boolean(patch.autoPlay);
+      if (patch.autoMoveVariety !== undefined) next.autoMoveVariety = Boolean(patch.autoMoveVariety);
+      if (patch.autoMoveAltChance !== undefined) next.autoMoveAltChance = this._clamp(patch.autoMoveAltChance, 0, 0.7, next.autoMoveAltChance);
+      if (patch.autoMoveMaxWinDrop !== undefined) next.autoMoveMaxWinDrop = this._clamp(patch.autoMoveMaxWinDrop, 0, 25, next.autoMoveMaxWinDrop);
       if (patch.personality !== undefined && ['AUTO', 'positional', 'tactical', 'aggressive', 'balanced'].includes(patch.personality)) {
         next.personality = patch.personality;
       }
@@ -3673,6 +3679,60 @@
       return !this.hasPromotionDialog();
     }
 
+    /**
+     * Choose which recommended arrow AutoMove executes.
+     * Usually plays rank #1 (blue arrow), and occasionally picks rank #2/#3
+     * when within maxWinDrop% (default <= 10%) below the blue arrow.
+     * Always stays on rank #1 for forced moves, in check, or mate threats.
+     */
+    selectCandidate(moves, status = null, context = null, rng = Math.random) {
+      if (!Array.isArray(moves) || !moves.length) return null;
+      const best = moves[0];
+      const bestWin = typeof best.win === 'number' ? best.win : winProb(best.cp || 0);
+      const wrap = (mv, rank) => {
+        const w = typeof mv.win === 'number' ? mv.win : winProb(mv.cp || 0);
+        return { move: mv, rank, winDrop: Math.max(0, Number((bestWin - w).toFixed(1))), isAlt: rank > 0 };
+      };
+
+      if (moves.length === 1) return wrap(best, 0);
+
+      const cfg = this._settings.get();
+      const enabled = Boolean(cfg.autoMoveVariety);
+      const altChance = Number.isFinite(cfg.autoMoveAltChance) ? cfg.autoMoveAltChance : 0.28;
+      const maxDrop = Number.isFinite(cfg.autoMoveMaxWinDrop) ? cfg.autoMoveMaxWinDrop : 10;
+
+      if (!enabled || altChance <= 0 || maxDrop <= 0) return wrap(best, 0);
+      if (context && (context.isForced || context.hasMateThreat)) return wrap(best, 0);
+      if (status && (status.inCheck || status.gameOver)) return wrap(best, 0);
+      if ((Number(best.cp) || 0) >= 9000 || (Number(best.cp) || 0) <= -400) return wrap(best, 0);
+
+      // Collect rank #2/#3 alternatives within <= maxDrop% win probability below blue arrow
+      const alts = [];
+      for (let i = 1; i < moves.length; i++) {
+        const cand = moves[i];
+        if (!cand || !cand.move) continue;
+        const candWin = typeof cand.win === 'number' ? cand.win : winProb(cand.cp || 0);
+        const drop = bestWin - candWin;
+        if (drop >= 0 && drop <= maxDrop) {
+          const weight = 1 / (1 + drop * 0.25);
+          alts.push({ mv: cand, rank: i, drop, weight });
+        }
+      }
+      if (!alts.length) return wrap(best, 0);
+
+      const r = typeof rng === 'function' ? rng() : Math.random();
+      if (r >= altChance) return wrap(best, 0);
+
+      const totalW = alts.reduce((sum, a) => sum + a.weight, 0);
+      let pick = (typeof rng === 'function' ? rng() : Math.random()) * totalW;
+      for (let i = 0; i < alts.length; i++) {
+        pick -= alts[i].weight;
+        if (pick <= 0) return wrap(alts[i].mv, alts[i].rank);
+      }
+      const last = alts[alts.length - 1];
+      return wrap(last.mv, last.rank);
+    }
+
     // ---------- Public execute ----------
     async execute(uciMove, fen, clockSeconds = null) {
       if (!this._enabled || this._busy || this._cleanup.stopped) return false;
@@ -5147,7 +5207,9 @@
     ui.setStatus((sync.status && sync.status.inCheck ? 'Giliranmu (Skak!)' : 'Giliranmu') + clkStr);
 
     if (autoMove.isEnabled() && finalMoves && finalMoves[0] && finalMoves[0].move) {
-      pendingAutoMove = { uci: finalMoves[0].move, fen: sync.fen, placement };
+      const choice = autoMove.selectCandidate(finalMoves, sync.status, result.context);
+      const chosenMove = (choice && choice.move && choice.move.move) ? choice.move.move : finalMoves[0].move;
+      pendingAutoMove = { uci: chosenMove, fen: sync.fen, placement, rank: choice ? choice.rank : 0, winDrop: choice ? choice.winDrop : 0 };
       if (!ui.isPopupOpen() && !ui.isDragging()) {
         autoMove.execute(pendingAutoMove.uci, pendingAutoMove.fen, myClockSec).then(ok => {
           if (ok && pendingAutoMove && pendingAutoMove.placement === placement) {
@@ -5244,12 +5306,19 @@
   ensureChessJs();
 
   window.__cv = {
-    version: '3.1.0',
+    version: '3.1.1',
     stop,
     setPersonality: (style) => {
       const ok = analysisManager.setPersonality(style);
       if (ok) ui.updatePersona(analysisManager.getPersona());
       return ok;
+    },
+    setAutoMoveVariety: ({ enabled, altChance, maxWinDrop } = {}) => {
+      const patch = {};
+      if (enabled !== undefined) patch.autoMoveVariety = Boolean(enabled);
+      if (altChance !== undefined) patch.autoMoveAltChance = Number(altChance);
+      if (maxWinDrop !== undefined) patch.autoMoveMaxWinDrop = Number(maxWinDrop);
+      return settings.update(patch);
     },
     getState: () => ({
       paused,
