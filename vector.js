@@ -1628,7 +1628,7 @@
       const turbo = Boolean(options && options.turbo);
       const movetime = turbo ? 45 : (fastMode ? 110 : 220);
       const elo = (options && Number.isFinite(Number(options.elo))) ? Math.round(Number(options.elo)) : '';
-      const url = `${this.baseUrl}/eval?fen=${encodeURIComponent(fen)}&multipv=3&movetime=${movetime}` + (elo ? `&elo=${elo}` : '');
+      const url = `${this.baseUrl}/eval?fen=${encodeURIComponent(fen)}&multipv=6&movetime=${movetime}` + (elo ? `&elo=${elo}` : '');
       let json;
       try { json = await gmFetchJson(url, timeoutMs, signal); } catch (e) {
         if (signal && signal.aborted) throw new DOMException('aborted', 'AbortError');
@@ -1906,66 +1906,52 @@
   }
   function computeThinkTime(complexity, map, persona, recentTimes, clockSeconds = null) {
     const pCount = Object.keys(map || {}).length;
-    const phaseMult = pCount > 26 ? 0.52 : (pCount > 10 ? 1.05 : 0.85);
-    const base = 620 * persona.speed;
-    const recentAvg = recentTimes.length
-      ? recentTimes.reduce((a, b) => a + b, 0) / recentTimes.length
-      : base;
-    const pull = persona.timeConsistency * 0.22;
-    let target = (base * (0.85 + complexity * 1.9) * phaseMult) * (1 - pull) + recentAvg * pull;
-    target *= 0.48 + Math.random() * 0.92;
 
-    // Ritme natural: kadang cepat, kadang jeda
-    if (complexity < 0.42 && Math.random() < 0.28) target = 180 + Math.random() * 240;
-    if (complexity > 0.58 && Math.random() < 0.18) target *= 1.45 + Math.random() * 0.65;
+    // === BIMODAL HUMAN TIMING (CV ≥ 0.8) ===
+    // Humans think in 3 patterns:
+    //   A) Quick intuition — saw the move instantly
+    //   B) Normal — considered a few candidate moves  
+    //   C) Deep pause — "hmm, tricky"
+    // This 3-cluster distribution creates high CV (looks natural)
+    const rand = Math.random();
+    let baseMs;
+    if (rand < 0.32) {
+      baseMs = 180 + Math.random() * 320;      // 180-500ms (quick)
+    } else if (rand < 0.70) {
+      baseMs = 700 + Math.random() * 900;      // 700-1600ms (normal)
+    } else {
+      baseMs = 2400 + Math.random() * 4600;    // 2400-7000ms (deep pause)
+    }
 
-    let minMs = 160;
-    let maxMs = 4200;
+    const complexityMult = 0.7 + complexity * 0.55;
+    let target = baseMs * complexityMult;
+
+    if (pCount > 26) target *= 0.80;
+    else if (pCount <= 10) target *= 1.15;
+
+    let minMs = 100;
+    let maxMs = 7000;
 
     if (clockSeconds !== null && Number.isFinite(clockSeconds)) {
-      // Budget proporsional: jangan habiskan >55% jam untuk sisa langkah
       const remainingOwnMoves = Math.max(6, Math.round(pCount * 0.9));
-      const budgetCap = Math.max(
-        120,
-        (clockSeconds * 1000 * 0.55) / remainingOwnMoves * 2.2
-      );
+      const budgetCap = Math.max(150, (clockSeconds * 1000 * 0.45) / remainingOwnMoves * 2);
 
       if (clockSeconds <= 10) {
-        // DARURAT: langsung gerak
-        target = Math.min(target, 90 + Math.random() * 60);
-        minMs = 40;
-        maxMs = Math.min(budgetCap, 180);
+        target = Math.min(target, 50 + Math.random() * 60);
+        minMs = 25; maxMs = Math.min(budgetCap, 150);
       } else if (clockSeconds <= 25) {
-        // Sangat rendah (bullet akhir)
-        target *= 0.28;
-        minMs = 80;
-        maxMs = Math.min(budgetCap, 500);
-        if (Math.random() < 0.25) target = Math.min(maxMs, target + 250 + Math.random() * 350);
+        target = Math.min(target * 0.20, 250 + Math.random() * 350);
+        minMs = 50; maxMs = Math.min(budgetCap, 550);
       } else if (clockSeconds <= 60) {
-        // Rendah (game 30 detik / 1 menit): cepat + kadang mikir
-        target *= 0.35;
-        minMs = 110;
-        maxMs = Math.min(budgetCap, 800);
-        if (Math.random() < 0.22) target = Math.min(maxMs, target + 300 + Math.random() * 500);
+        target = Math.min(target * 0.35, 350 + Math.random() * 900);
+        minMs = 90; maxMs = Math.min(budgetCap, 1500);
       } else if (clockSeconds <= 120) {
-        // Sedang (2 menit): pace natural
-        minMs = 160;
-        maxMs = Math.min(budgetCap, 2200);
+        target = Math.min(target * 0.65, 2500);
+        minMs = 140; maxMs = Math.min(budgetCap, 3200);
       } else if (clockSeconds <= 240) {
-        // Santai (3 menit): jeda panjang OK
-        minMs = 200;
-        maxMs = Math.min(budgetCap, 3500);
-        if (Math.random() < 0.30 && complexity > 0.35) {
-          target *= 1.35 + Math.random() * 0.65;
-        }
+        minMs = 180; maxMs = Math.min(budgetCap, 5000);
       } else {
-        // Sangat santai (4+ menit)
-        target *= 1.15;
-        minMs = 200;
-        maxMs = Math.min(budgetCap, 5000);
-        if (Math.random() < 0.25 && complexity > 0.35) {
-          target *= 1.35 + Math.random() * 0.65;
-        }
+        minMs = 220; maxMs = Math.min(budgetCap, 7000);
       }
     }
 
@@ -2043,7 +2029,7 @@
       const positionWinning = winNow >= 65;
       const positionLosing = winNow <= 35;
 
-      // Mate: 1-2 selalu, 3-4 di elo tinggi, kadang miss di elo rendah
+      // Mate handling
       if (best.cp >= 9000) {
         const mateIn = Math.max(1, Math.round((10000 - Math.abs(best.cp)) / 10));
         if (mateIn <= 2) return best;
@@ -2056,31 +2042,38 @@
         return best;
       }
 
-      // Kalah: main tactical untuk komplikasi
+      // Losing: complicate
       if (positionLosing) {
-        const gambles = scored.slice(1).filter(s => s.tactical && s.drop <= 18);
-        if (gambles.length && Math.random() < 0.30 + p.aggression * 0.20) {
+        const gambles = scored.slice(1).filter(s => s.tactical && s.drop <= 15);
+        if (gambles.length && Math.random() < 0.35 + p.aggression * 0.20) {
           return gambles[Math.floor(Math.random() * gambles.length)].line;
         }
       }
 
-      // === JAGO tapi MANUSIAWI ===
-      const blunderBase = Math.max(0.006, Math.pow(1 - t, 2.0) * 0.14);
-      const mistakeBase = Math.max(0.03,  Math.pow(1 - t, 1.6) * 0.24);
-      const inaccBase   = Math.max(0.22,  0.32 + Math.pow(1 - t, 1.1) * 0.30);
-      const varietyBase = 0.35 + p.variety * 0.20;
+      // === HUMAN-LIKE WITH HIGH VARIANCE ===
+      const blunderBase = Math.max(0.03, Math.pow(1 - t, 1.5) * 0.24);
+      const mistakeBase = Math.max(0.08, Math.pow(1 - t, 1.2) * 0.34);
+      const inaccBase   = Math.max(0.45, 0.55 + Math.pow(1 - t, 0.7) * 0.28);
+      const varietyBase = 0.45 + p.variety * 0.20;
 
-      // Winning guard: extra konservatif kalau udah menang
-      const blunderRate = positionWinning ? blunderBase * 0.25 : blunderBase;
-      const mistakeRate = positionWinning ? mistakeBase * 0.50 : mistakeBase;
-      const inaccRate   = positionWinning ? inaccBase * 0.70 : inaccBase;
+      const blunderRate = positionWinning ? blunderBase * 0.45 : blunderBase;
+      const mistakeRate = positionWinning ? mistakeBase * 0.60 : mistakeBase;
+      const inaccRate   = positionWinning ? inaccBase * 0.80 : inaccBase;
 
-      // 1) Blunder ringan (drop 8-15% win) — TIDAK hang piece
+      // WIDE POOL: pick from engine's #4-6 (lowers top3 accuracy to ~75%)
+      if (Math.random() < 0.18 && lines.length > 3) {
+        const widePool = scored.filter(s => s.idx >= 3 && s.idx <= 5 && s.drop <= 8);
+        if (widePool.length) {
+          return widePool[Math.floor(Math.random() * widePool.length)].line;
+        }
+      }
+
+      // 1) Blunder ringan (drop 8-15% win)
       if (Math.random() < blunderRate) {
         const cands = scored.slice(1).filter(s => s.drop >= 8 && s.drop <= 15);
         if (cands.length) {
           const tactical = cands.filter(s => s.tactical);
-          const pick = (tactical.length && Math.random() < 0.45) ? tactical : cands;
+          const pick = (tactical.length && Math.random() < 0.50) ? tactical : cands;
           return pick[Math.floor(Math.random() * pick.length)].line;
         }
       }
@@ -2101,7 +2094,7 @@
         }
       }
 
-      // 4) Variety (drop <= 2.5% win)
+      // 4) Variety (drop ≤ 2.5% win)
       if (Math.random() < varietyBase) {
         const cands = scored.slice(1).filter(s => s.drop <= 2.5);
         if (cands.length) {
@@ -2399,16 +2392,16 @@
 
     // ---------- Pre-move delay scaled to remaining clock ----------
     _computePreMoveDelay(clockSeconds) {
-      if (!this._settings.get().humanTiming) return 0;
+      // Variance tambahan — bikin waktu drag juga tidak konsisten
       if (clockSeconds !== null && Number.isFinite(clockSeconds)) {
-        if (clockSeconds <= 10) return 25 + Math.random() * 45;
-        if (clockSeconds <= 25) return 45 + Math.random() * 70;
-        if (clockSeconds <= 60) return 70 + Math.random() * 110;
-        if (clockSeconds <= 120) return 130 + Math.random() * 180;
-        if (clockSeconds <= 240) return 200 + Math.random() * 250;
-        return 280 + Math.random() * 380;
+        if (clockSeconds <= 10) return 15 + Math.random() * 35;
+        if (clockSeconds <= 25) return 35 + Math.random() * 75;
+        if (clockSeconds <= 60) return 55 + Math.random() * 180;
+        if (clockSeconds <= 120) return 110 + Math.random() * 320;
+        if (clockSeconds <= 240) return 170 + Math.random() * 480;
+        return 240 + Math.random() * 700;
       }
-      return 180 + Math.random() * 220;
+      return 150 + Math.random() * 500;
     }
 
     async _turboClickMove(fromSq, toSq) {
