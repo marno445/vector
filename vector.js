@@ -3418,16 +3418,43 @@
       return false;
     }
 
+    _rand(min, max) {
+      return min + Math.random() * (max - min);
+    }
+
+    _preferredPointerType() {
+      try {
+        if ((typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0) ||
+            (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches)) {
+          return 'touch';
+        }
+      } catch (_) {}
+      return 'mouse';
+    }
+
+    _jitterPoint(coords, spreadRatio = 0.14) {
+      const r = (coords.cell || 48) * spreadRatio;
+      return {
+        x: coords.x + this._rand(-r, r),
+        y: coords.y + this._rand(-r, r)
+      };
+    }
+
     _dispatch(target, type, props) {
       if (!target || typeof target.dispatchEvent !== 'function') return;
       const pageWin = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
       const PtrCtor = pageWin.PointerEvent || (typeof PointerEvent === 'function' ? PointerEvent : null);
       const MouseCtor = pageWin.MouseEvent || MouseEvent;
+      const pType = (props && props.pointerType) || this._preferredPointerType();
       try {
         const base = { bubbles: true, cancelable: true, composed: true, view: pageWin, ...props };
         if (type.startsWith('pointer') && PtrCtor) {
           target.dispatchEvent(new PtrCtor(type, {
-            pointerId: 1, pointerType: 'mouse', isPrimary: true, ...base
+            pointerId: 1,
+            pointerType: pType,
+            isPrimary: true,
+            pressure: (props && props.buttons) ? this._rand(0.35, 0.72) : 0,
+            ...base
           }));
         } else {
           target.dispatchEvent(new MouseCtor(type, base));
@@ -3438,7 +3465,7 @@
           const fallback = { bubbles: true, cancelable: true, composed: true, ...props };
           if (type.startsWith('pointer') && typeof PointerEvent === 'function') {
             target.dispatchEvent(new PointerEvent(type, {
-              pointerId: 1, pointerType: 'mouse', isPrimary: true, ...fallback
+              pointerId: 1, pointerType: pType, isPrimary: true, ...fallback
             }));
           } else {
             target.dispatchEvent(new MouseEvent(type, fallback));
@@ -3559,15 +3586,46 @@
       return landed === expectedPiece;
     }
 
-    // ---------- Pre-move delay scaled to remaining clock ----------
-    _computePreMoveDelay(clockSeconds) {
-      // Deterministic minimal stabilization pause (no artificial random delays)
-      if (clockSeconds !== null && Number.isFinite(clockSeconds)) {
-        if (clockSeconds <= 15) return 0;
-        if (clockSeconds <= 35) return 20;
-        return 45;
+    // ---------- Pre-move delay scaled naturally to clock & position ----------
+    _computePreMoveDelay(clockSeconds, context = null, errorType = 'best') {
+      if (!this._settings.get().humanTiming) return 0;
+      const hasClock = clockSeconds !== null && Number.isFinite(clockSeconds);
+      const clk = hasClock ? clockSeconds : 120;
+
+      // Very low clock: quick human reflex so we don't flag
+      if (clk <= 10) return Math.round(this._rand(0, 45));
+      if (clk <= 20) return Math.round(this._rand(40, 180));
+
+      // Skewed distribution so most moves are brisk with occasional deeper thinks
+      const u = Math.pow(Math.random(), 1.35);
+      let minMs = 260, maxMs = 1150;
+      if (clk <= 40) { minMs = 110; maxMs = 420; }
+      else if (clk <= 75) { minMs = 200; maxMs = 760; }
+      else if (clk <= 180) { minMs = 300; maxMs = 1350; }
+      else { minMs = 420; maxMs = 2400; }
+
+      let delay = minMs + u * (maxMs - minMs);
+
+      // Adjust by position feel
+      const level = context && context.level ? context.level : 'moderate';
+      if (context && context.isForced) delay *= 0.25;
+      else if (context && context.hasRecapture && level !== 'critical') delay *= 0.45;
+      else if (level === 'simple') delay *= 0.65;
+      else if (level === 'complex') delay *= 1.25;
+      else if (level === 'critical') delay *= 1.4;
+
+      // Slight extra hesitation on intentional imperfect moves
+      if (errorType === 'inaccuracy') delay *= this._rand(1.05, 1.35);
+      else if (errorType === 'mistake' || errorType === 'blunder') delay *= this._rand(1.15, 1.55);
+
+      // Occasional "double-check / ragu" pause when clock is comfortable
+      if (clk > 45 && !(context && context.isForced) && Math.random() < 0.16) {
+        delay += this._rand(220, Math.min(1100, clk * 8));
       }
-      return 45;
+
+      // Never spend more than ~5% of remaining clock on one pre-move pause
+      const hardCap = hasClock ? Math.max(120, Math.min(3600, clk * 50)) : 2800;
+      return Math.round(Math.max(0, Math.min(hardCap, delay)));
     }
 
     async _turboClickMove(fromSq, toSq) {
@@ -3590,7 +3648,7 @@
       return true;
     }
 
-    // ---------- Drag execution ----------
+    // ---------- Drag execution (natural touch + Bezier arc + hesitation) ----------
     async _dragMove(fromSq, toSq, token, expectedPlacement, clockSeconds) {
       const pieceEl = this._findPieceElement(fromSq);
       const targetEl = this._findTargetElement(toSq);
@@ -3603,56 +3661,83 @@
       const toCoords = this._getSquareCoords(toSq);
       if (!fromCoords || !toCoords) return false;
 
-      const fx = fromCoords.x;
-      const fy = fromCoords.y;
-      const tx = toCoords.x;
-      const ty = toCoords.y;
-
+      const humanOn = Boolean(this._settings.get().humanTiming);
       const fast = clockSeconds !== null && clockSeconds <= 35;
+      const comfyClock = clockSeconds === null || clockSeconds > 45;
 
-      // Hover approach (deterministic, abortable if board changes)
-      await this._sleep(fast ? 12 : 24);
+      // Slight random landing offset inside the square (like a real finger/mouse)
+      const fPt = humanOn ? this._jitterPoint(fromCoords, fast ? 0.08 : 0.14) : fromCoords;
+      const tPt = humanOn ? this._jitterPoint(toCoords, fast ? 0.08 : 0.14) : toCoords;
+      const fx = fPt.x, fy = fPt.y;
+      const tx = tPt.x, ty = tPt.y;
+
+      const pageWin = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
+      const pageDoc = pageWin.document || document;
+
+      // Hover / touch approach
+      await this._sleep(fast ? this._rand(10, 22) : this._rand(25, 95));
       if (this._isStale(token, expectedPlacement)) return false;
       this._dispatch(pieceEl, 'pointerover',  { clientX: fx, clientY: fy, buttons: 0 });
       this._dispatch(pieceEl, 'pointerenter', { clientX: fx, clientY: fy, buttons: 0 });
       this._dispatch(pieceEl, 'mouseover',    { clientX: fx, clientY: fy, buttons: 0 });
       this._dispatch(pieceEl, 'mouseenter',   { clientX: fx, clientY: fy, buttons: 0 });
       this._dispatch(pieceEl, 'pointermove',  { clientX: fx, clientY: fy, buttons: 0 });
-      await this._sleep(fast ? 10 : 18);
+
+      // Occasional brief hesitation before grabbing the piece
+      const hoverWait = (humanOn && comfyClock && Math.random() < 0.22)
+        ? this._rand(90, 260)
+        : (fast ? this._rand(8, 20) : this._rand(20, 65));
+      await this._sleep(hoverWait);
       if (this._isStale(token, expectedPlacement)) return false;
 
       // Press down
       this._dispatch(pieceEl, 'pointerdown', { clientX: fx, clientY: fy, button: 0, buttons: 1, which: 1 });
       this._dispatch(pieceEl, 'mousedown',   { clientX: fx, clientY: fy, button: 0, buttons: 1, which: 1 });
-      await this._sleep(fast ? 16 : 24);
+      await this._sleep(fast ? this._rand(16, 30) : this._rand(28, 70));
 
-      // Smooth deterministic drag path (cubic ease-out)
-      const steps = fast ? 3 : 5;
+      // Quadratic Bezier curve control point with slight perpendicular arc
+      const dx = tx - fx, dy = ty - fy;
+      const dist = Math.hypot(dx, dy) || 1;
+      const perpX = -dy / dist, perpY = dx / dist;
+      const arc = humanOn ? this._rand(-1, 1) * Math.min(28, dist * 0.16) : 0;
+      const cx = (fx + tx) / 2 + perpX * arc;
+      const cy = (fy + ty) / 2 + perpY * arc;
+
+      const steps = fast ? Math.round(this._rand(3, 5)) : Math.round(this._rand(6, 10));
+      const willHesitateMid = humanOn && comfyClock && Math.random() < 0.18;
+      const hesitateAt = willHesitateMid ? Math.max(2, Math.floor(steps * this._rand(0.55, 0.8))) : -1;
+
       for (let i = 1; i <= steps; i++) {
         if (this._isStale(token, expectedPlacement)) return false;
         const t = i / steps;
-        const e = 1 - Math.pow(1 - t, 3);
-        const x = fx + (tx - fx) * e;
-        const y = fy + (ty - fy) * e;
+        // Smooth ease-in-out
+        const e = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+        const inv = 1 - e;
+        const jitter = humanOn && i < steps ? 1.2 : 0;
+        const x = inv * inv * fx + 2 * inv * e * cx + e * e * tx + (jitter ? this._rand(-jitter, jitter) : 0);
+        const y = inv * inv * fy + 2 * inv * e * cy + e * e * ty + (jitter ? this._rand(-jitter, jitter) : 0);
         const mp = { clientX: x, clientY: y, buttons: 1, which: 1 };
-        const pageWin = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
-        const pageDoc = pageWin.document || document;
         this._dispatch(pageDoc, 'pointermove', mp);
         this._dispatch(pageWin, 'pointermove', mp);
         this._dispatch(pageDoc, 'mousemove',   mp);
         this._dispatch(pageWin, 'mousemove',   mp);
-        await this._sleep(fast ? 5 : 8);
+
+        if (i === hesitateAt) {
+          // Slight "ragu-ragu" pause mid-drag before dropping piece
+          await this._sleep(this._rand(140, 360));
+          if (this._isStale(token, expectedPlacement)) return false;
+        } else {
+          await this._sleep(fast ? this._rand(6, 14) : this._rand(10, 26));
+        }
       }
 
       if (this._isStale(token, expectedPlacement)) return false;
-      await this._sleep(fast ? 12 : 20);
+      await this._sleep(fast ? this._rand(12, 26) : this._rand(22, 65));
 
       if (this._isStale(token, expectedPlacement)) return false;
       // Release on target element + document + window
       const releaseEl = this._findTargetElement(toSq) || targetEl;
       const fp = { clientX: tx, clientY: ty, buttons: 0, button: 0, which: 1 };
-      const pageWin = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
-      const pageDoc = pageWin.document || document;
       this._dispatch(releaseEl, 'pointerup', fp);
       this._dispatch(pageDoc,   'pointerup', fp);
       this._dispatch(pageWin,   'pointerup', fp);
@@ -3660,7 +3745,7 @@
       this._dispatch(pageDoc,   'mouseup',   fp);
       this._dispatch(pageWin,   'mouseup',   fp);
       this._dispatch(releaseEl, 'click', { clientX: tx, clientY: ty, button: 0 });
-      await this._sleep(fast ? 20 : 32);
+      await this._sleep(fast ? this._rand(20, 36) : this._rand(32, 60));
 
       return true;
     }
@@ -3677,21 +3762,30 @@
 
       const fast = clockSeconds !== null && clockSeconds <= 35;
 
+      const humanOn = Boolean(this._settings.get().humanTiming);
+      const fPt = humanOn ? this._jitterPoint(fromCoords, fast ? 0.08 : 0.14) : fromCoords;
+      const tPt = humanOn ? this._jitterPoint(toCoords, fast ? 0.08 : 0.14) : toCoords;
+
       const clickOn = async (el, x, y) => {
         const p = { clientX: x, clientY: y, button: 0 };
         this._dispatch(el, 'pointerdown', { ...p, buttons: 1, which: 1 });
         this._dispatch(el, 'mousedown',   { ...p, buttons: 1, which: 1 });
-        await this._sleep(fast ? 20 : 32);
+        await this._sleep(fast ? this._rand(22, 42) : this._rand(38, 82));
         this._dispatch(el, 'pointerup', { ...p, buttons: 0, which: 1 });
         this._dispatch(el, 'mouseup',   { ...p, buttons: 0, which: 1 });
         this._dispatch(el, 'click', p);
       };
 
       if (this._isStale(token, expectedPlacement)) return false;
-      await clickOn(fromEl, fromCoords.x, fromCoords.y);
-      await this._sleep(fast ? 80 : 120);
-      await clickOn(toEl, toCoords.x, toCoords.y);
-      await this._sleep(fast ? 35 : 60);
+      await clickOn(fromEl, fPt.x, fPt.y);
+      // Natural pause between first tap and second tap (slightly longer if hesitating)
+      const betweenWait = (humanOn && !fast && Math.random() < 0.22)
+        ? this._rand(190, 440)
+        : (fast ? this._rand(65, 130) : this._rand(110, 260));
+      await this._sleep(betweenWait);
+      if (this._isStale(token, expectedPlacement)) return false;
+      await clickOn(toEl, tPt.x, tPt.y);
+      await this._sleep(fast ? this._rand(30, 55) : this._rand(45, 85));
       return true;
     }
 
@@ -3925,7 +4019,7 @@
     }
 
     // ---------- Public execute ----------
-    async execute(uciMove, fen, clockSeconds = null) {
+    async execute(uciMove, fen, clockSeconds = null, context = null, errorType = 'best') {
       if (!this._enabled || this._busy || this._cleanup.stopped) return false;
       if (this._isMyClockRunning && !this._isMyClockRunning()) return false;
       const myColor = this._board.isFlipped() ? 'b' : 'w';
@@ -3970,7 +4064,7 @@
       const turbo = !this._settings.get().humanTiming;
 
       try {
-        const preDelay = this._computePreMoveDelay(clockSeconds);
+        const preDelay = this._computePreMoveDelay(clockSeconds, context, errorType);
         if (preDelay > 0) await this._sleep(preDelay);
         if (this._isStale(token, expectedPlacement)) return false;
 
@@ -4008,8 +4102,13 @@
           if (this._isStale(token, expectedPlacement)) return false;
         }
 
-        // Strategy 1: full drag (primary when Human: ON, fallback when turbo click missed)
-        await this._dragMove(from, to, token, expectedPlacement, turbo ? 1 : clockSeconds);
+        // Strategy 1: mix natural tap-tap (~25%) and curved drag (~75%) when Human: ON
+        const preferTap = !turbo && clockSeconds !== null && clockSeconds > 25 && Math.random() < 0.25;
+        if (preferTap) {
+          await this._clickMove(from, to, token, expectedPlacement, clockSeconds);
+        } else {
+          await this._dragMove(from, to, token, expectedPlacement, turbo ? 1 : clockSeconds);
+        }
         await this._sleep(turbo ? 35 : 140);
 
         if (this.hasPromotionDialog() || (promo && !this._getPieceAt(from))) {
@@ -5302,7 +5401,7 @@
         // Retry queued auto-move automatically once popup is closed / unblocked
         if (autoMove.isEnabled() && pendingAutoMove && pendingAutoMove.placement === placement && !autoMove.isBusy()) {
           if (!ui.isPopupOpen() && !ui.isDragging() && boardDetector.isMyClockRunning()) {
-            autoMove.execute(pendingAutoMove.uci, pendingAutoMove.fen, currentClock).then(ok => {
+            autoMove.execute(pendingAutoMove.uci, pendingAutoMove.fen, currentClock, pendingAutoMove.context || null, pendingAutoMove.errorType || 'best').then(ok => {
               if (ok && pendingAutoMove && pendingAutoMove.placement === placement) {
                 pendingAutoMove = null;
               }
@@ -5464,9 +5563,9 @@
         const tagMap = { inaccuracy: 'Inaccuracy', mistake: 'Mistake', blunder: 'Blunder aman' };
         ui.setStatus(`Giliranmu • ${tagMap[errType]}${clkStr}`);
       }
-      pendingAutoMove = { uci: chosenMove, fen: sync.fen, placement, rank: choice ? choice.rank : 0, winDrop: choice ? choice.winDrop : 0, errorType: errType };
+      pendingAutoMove = { uci: chosenMove, fen: sync.fen, placement, rank: choice ? choice.rank : 0, winDrop: choice ? choice.winDrop : 0, errorType: errType, context: result.context };
       if (!ui.isPopupOpen() && !ui.isDragging()) {
-        autoMove.execute(pendingAutoMove.uci, pendingAutoMove.fen, postMyClock).then(ok => {
+        autoMove.execute(pendingAutoMove.uci, pendingAutoMove.fen, postMyClock, pendingAutoMove.context, pendingAutoMove.errorType).then(ok => {
           if (ok && pendingAutoMove && pendingAutoMove.placement === placement) {
             pendingAutoMove = null;
           }
