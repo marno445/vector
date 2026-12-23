@@ -1,3 +1,19 @@
+// ==UserScript==
+// @name         VECTOR Chess Analyzer (Local Stockfish)
+// @namespace    vector-chess-local
+// @version      2.8.5
+// @description  Chess analysis overlay with Local Stockfish (127.0.0.1:8787), Auto Move, and Auto Play
+// @match        https://www.chess.com/*
+// @match        https://chess.com/*
+// @grant        GM_xmlhttpRequest
+// @connect      127.0.0.1
+// @connect      localhost
+// @connect      www.chessdb.cn
+// @connect      lichess.org
+// @connect      stockfish.online
+// @run-at       document-idle
+// ==/UserScript==
+
 /**
  * VECTOR Chess Analysis Overlay — v2.8.0
  *
@@ -1531,6 +1547,60 @@
     }
   }
 
+  function gmFetchJson(url, timeoutMs, signal) {
+    if (typeof GM_xmlhttpRequest === 'function') {
+      return new Promise((resolve, reject) => {
+        if (signal && signal.aborted) {
+          return reject(new DOMException('aborted', 'AbortError'));
+        }
+        let settled = false;
+        let req = null;
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          try { if (req && typeof req.abort === 'function') req.abort(); } catch (_) {}
+          reject(new DOMException('aborted', 'AbortError'));
+        };
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
+        const finish = (fn, val) => {
+          if (settled) return;
+          settled = true;
+          if (signal) signal.removeEventListener('abort', onAbort);
+          fn(val);
+        };
+
+        try {
+          req = GM_xmlhttpRequest({
+            method: 'GET',
+            url,
+            timeout: timeoutMs,
+            headers: { Accept: 'application/json' },
+            onload: (res) => {
+              if (res.status < 200 || res.status >= 300) {
+                return finish(reject, new EngineError('HTTP_ERROR', `LocalStockfish HTTP ${res.status}`, { status: res.status }));
+              }
+              try {
+                finish(resolve, JSON.parse(res.responseText));
+              } catch (_) {
+                finish(reject, new EngineError('INVALID_RESPONSE', 'LocalStockfish invalid JSON'));
+              }
+            },
+            ontimeout: () => finish(reject, new EngineError('TIMEOUT', 'LocalStockfish timeout')),
+            onerror: () => finish(reject, new EngineError('NETWORK', 'LocalStockfish offline')),
+            onabort: () => finish(reject, new DOMException('aborted', 'AbortError'))
+          });
+        } catch (e) {
+          finish(reject, new EngineError('NETWORK', e.message || 'GM_xmlhttpRequest error'));
+        }
+      });
+    }
+    return fetchWithTimeout(url, timeoutMs, signal).then(async (res) => {
+      if (!res.ok) throw new EngineError('HTTP_ERROR', `LocalStockfish HTTP ${res.status}`, { status: res.status });
+      try { return await res.json(); } catch (_) { throw new EngineError('INVALID_RESPONSE', 'LocalStockfish invalid JSON'); }
+    });
+  }
+
   class LocalStockfishAdapter {
     constructor(baseUrl = 'http://127.0.0.1:8787') {
       this.name = 'LocalStockfish';
@@ -1541,15 +1611,13 @@
       const movetime = fastMode ? 85 : 170;
       const elo = (options && Number.isFinite(Number(options.elo))) ? Math.round(Number(options.elo)) : '';
       const url = `${this.baseUrl}/eval?fen=${encodeURIComponent(fen)}&multipv=3&movetime=${movetime}` + (elo ? `&elo=${elo}` : '');
-      let res;
-      try { res = await fetchWithTimeout(url, timeoutMs, signal); } catch (e) {
+      let json;
+      try { json = await gmFetchJson(url, timeoutMs, signal); } catch (e) {
         if (signal && signal.aborted) throw new DOMException('aborted', 'AbortError');
+        if (e instanceof EngineError) throw e;
         if (e && e.name === 'AbortError') throw new EngineError('TIMEOUT', 'LocalStockfish timeout');
         throw new EngineError('NETWORK', e.message || 'LocalStockfish offline');
       }
-      if (!res.ok) throw new EngineError('HTTP_ERROR', `LocalStockfish HTTP ${res.status}`, { status: res.status });
-      let json;
-      try { json = await res.json(); } catch (_) { throw new EngineError('INVALID_RESPONSE', 'LocalStockfish invalid JSON'); }
       if (!json || !Array.isArray(json.moves) || !json.moves.length) {
         throw new EngineError('EMPTY_RESPONSE', 'LocalStockfish empty moves');
       }
