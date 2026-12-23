@@ -65,7 +65,8 @@
     overlayOpacity: 0.92,
     arrowThickness: 1.0,
     humanTiming: true,
-    autoMove: false
+    autoMove: false,
+    autoPlay: false
   });
 
   const STORAGE_KEY = 'vector_chess_settings_v22';
@@ -285,6 +286,7 @@
       if (patch.arrowThickness !== undefined) next.arrowThickness = this._clamp(patch.arrowThickness, 0.5, 2.0, next.arrowThickness);
       if (patch.humanTiming !== undefined) next.humanTiming = Boolean(patch.humanTiming);
       if (patch.autoMove !== undefined) next.autoMove = Boolean(patch.autoMove);
+      if (patch.autoPlay !== undefined) next.autoPlay = Boolean(patch.autoPlay);
       this._data = next;
       if (persist) this.save();
       return this.get();
@@ -741,9 +743,9 @@
           const t = (el.textContent || '').toLowerCase();
           if (!t) continue;
           let outcome = null;
-          if (/you won|kamu menang|victory|won by/.test(t)) outcome = 'win';
-          else if (/you lost|kamu kalah|defeat|lost by/.test(t)) outcome = 'lose';
-          else if (/draw|seri|remis|stalemate/.test(t)) outcome = 'draw';
+          if (/you won|kamu menang|anda menang|victory|won by/.test(t)) outcome = 'win';
+          else if (/you lost|kamu kalah|anda kalah|defeat|lost by/.test(t)) outcome = 'lose';
+          else if (/draw|seri|remis|stalemate|pengulangan|repetition/.test(t)) outcome = 'draw';
 
           if (/resign|menyerah|gave up/.test(t)) {
             const label = outcome === 'lose' ? 'LOSE • Menyerah' : (outcome === 'win' ? 'WIN • Lawan menyerah' : 'Lawan menyerah');
@@ -793,6 +795,94 @@
         this._errors.capture('DETECT_GAME_RESULT', e);
       }
       return null;
+    }
+
+    /**
+     * Find and click Chess.com's "New <time control>" button on the game-over modal
+     * (e.g. "1 + 1 Baru", "1 min Baru", "New 1 + 1", "New 10 min").
+     * Explicitly avoids clicking "Tanding Ulang" / "Rematch" or "Ulasan Permainan" / "Review".
+     */
+    clickNewGameButton() {
+      try {
+        const isVisible = (el) => {
+          if (!el || el.disabled) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+
+        const dispatchFullClick = (el) => {
+          const r = el.getBoundingClientRect();
+          const x = r.left + r.width / 2;
+          const y = r.top + r.height / 2;
+          const base = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, button: 0 };
+          try {
+            if (typeof PointerEvent === 'function') {
+              el.dispatchEvent(new PointerEvent('pointerdown', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 1, which: 1 }));
+            }
+            el.dispatchEvent(new MouseEvent('mousedown', { ...base, buttons: 1, which: 1 }));
+            if (typeof PointerEvent === 'function') {
+              el.dispatchEvent(new PointerEvent('pointerup', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 0, which: 1 }));
+            }
+            el.dispatchEvent(new MouseEvent('mouseup', { ...base, buttons: 0, which: 1 }));
+            el.dispatchEvent(new MouseEvent('click', base));
+            if (typeof el.click === 'function') el.click();
+          } catch (_) {}
+          return true;
+        };
+
+        // 1. Direct Chess.com data-cy / class selectors
+        const directSelectors = [
+          '[data-cy="game-over-new-game-button"]',
+          '[data-cy="new-game-button"]',
+          '[data-cy*="new-game"] button',
+          '.game-over-modal-content [data-cy*="new-game"]',
+          '.game-over-buttons-component button[class*="new-game"]'
+        ];
+        for (const sel of directSelectors) {
+          const el = document.querySelector(sel);
+          if (isVisible(el)) return dispatchFullClick(el);
+        }
+
+        // 2. Text-based match inside game-over modal (supports Indonesian & English)
+        const modalSelectors = [
+          '.game-over-modal-content',
+          '[data-cy="game-over-modal"]',
+          '.live-game-over-modal',
+          '.board-modal-component',
+          '.game-over-buttons-component'
+        ];
+        const excludeRe = /tanding ulang|rematch|ulasan|review|bagikan|share|analisis|analysis|batal|cancel|tutup|close/i;
+        const newGameRe = /(baru|new|main lagi|play again)/i;
+        const timeCtrlRe = /\d+\s*(\+\s*\d+|min|menit|sec|detik|jam|hr|m)/i;
+
+        for (const mSel of modalSelectors) {
+          const modals = document.querySelectorAll(mSel);
+          for (let i = 0; i < modals.length; i++) {
+            const modal = modals[i];
+            if (!isVisible(modal)) continue;
+            const btns = modal.querySelectorAll('button, a, [role="button"]');
+            // Pass A: exact match with both time control + Baru/New (e.g. "1 + 1 Baru", "1 min Baru")
+            for (let j = 0; j < btns.length; j++) {
+              const btn = btns[j];
+              if (!isVisible(btn)) continue;
+              const txt = (btn.textContent || '').replace(/\s+/g, ' ').trim();
+              if (!txt || excludeRe.test(txt)) continue;
+              if (newGameRe.test(txt) && timeCtrlRe.test(txt)) return dispatchFullClick(btn);
+            }
+            // Pass B: fallback to any "Baru" / "New" button inside the game-over modal
+            for (let j = 0; j < btns.length; j++) {
+              const btn = btns[j];
+              if (!isVisible(btn)) continue;
+              const txt = (btn.textContent || '').replace(/\s+/g, ' ').trim();
+              if (!txt || excludeRe.test(txt)) continue;
+              if (newGameRe.test(txt) || timeCtrlRe.test(txt)) return dispatchFullClick(btn);
+            }
+          }
+        }
+      } catch (e) {
+        this._errors.capture('AUTO_PLAY_CLICK', e);
+      }
+      return false;
     }
 
     sampleBoardColors() {
@@ -2534,16 +2624,17 @@
         + '<div style="background:rgba(0,0,0,.2);border:1px solid rgba(255,255,255,.07);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:8px;">'
         + '<div style="display:flex;align-items:center;gap:8px;"><span style="font-size:10px;color:#94a3b8;width:72px;">Opacity</span><input id="cv-opacity" type="range" min="0.25" max="1" step="0.05" value="0.92" style="flex:1;accent-color:#a855f7;"><span id="cv-opacity-val" style="font-size:10px;color:#cbd5e1;width:32px;text-align:right;">92%</span></div>'
         + '<div style="display:flex;align-items:center;gap:8px;"><span style="font-size:10px;color:#94a3b8;width:72px;">Ketebalan</span><input id="cv-thick" type="range" min="0.5" max="2" step="0.1" value="1" style="flex:1;accent-color:#a855f7;"><span id="cv-thick-val" style="font-size:10px;color:#cbd5e1;width:32px;text-align:right;">1.0×</span></div>'
-        + '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">'
+        + '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">'
         + '<div style="display:flex;gap:6px;align-items:center;">'
         + '<span style="font-size:10px;color:#94a3b8;width:72px;">Warna panah</span>'
         + '<input id="cv-c1" type="color" value="#38bdf8" style="width:26px;height:22px;border:1px solid rgba(255,255,255,.18);border-radius:5px;background:transparent;cursor:pointer;padding:1px;">'
         + '<input id="cv-c2" type="color" value="#fbbf24" style="width:26px;height:22px;border:1px solid rgba(255,255,255,.18);border-radius:5px;background:transparent;cursor:pointer;padding:1px;">'
         + '<input id="cv-c3" type="color" value="#f87171" style="width:26px;height:22px;border:1px solid rgba(255,255,255,.18);border-radius:5px;background:transparent;cursor:pointer;padding:1px;">'
         + '</div>'
-        + '<div style="display:flex;gap:5px;align-items:center;">'
+        + '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">'
         + '<button id="cv-human-btn" class="cv-btn" type="button" style="cursor:pointer;border:none;border-radius:999px;padding:4px 9px;font:700 9.5px system-ui;">Human: ON</button>'
         + '<button id="cv-automove-btn" class="cv-btn" type="button" style="cursor:pointer;border:none;border-radius:999px;padding:4px 9px;font:700 9.5px system-ui;">Auto: OFF</button>'
+        + '<button id="cv-autoplay-btn" class="cv-btn" type="button" style="cursor:pointer;border:none;border-radius:999px;padding:4px 9px;font:700 9.5px system-ui;">Play: OFF</button>'
         + '</div>'
         + '</div></div>'
         + '</div>'
@@ -2586,6 +2677,13 @@
         this._settings.update({ autoMove: next });
         this.updateAutoMoveButton();
         if (this._cb.onAutoMoveToggle) this._cb.onAutoMoveToggle(next);
+      });
+
+      add(this._popup.querySelector('#cv-autoplay-btn'), 'click', () => {
+        const next = !this._settings.get().autoPlay;
+        this._settings.update({ autoPlay: next });
+        this.updateAutoPlayButton();
+        if (this._cb.onAutoPlayToggle) this._cb.onAutoPlayToggle(next);
       });
 
       add(this._popup.querySelector('#cv-opacity'), 'input', (e) => {
@@ -2873,6 +2971,16 @@
       if (!btn) return;
       const on = this._settings.get().autoMove;
       btn.textContent = on ? 'Auto: ON' : 'Auto: OFF';
+      btn.style.background = on ? 'rgba(74,222,128,.16)' : 'rgba(255,255,255,.08)';
+      btn.style.color = on ? '#4ade80' : '#94a3b8';
+      btn.style.border = on ? '1px solid rgba(74,222,128,.38)' : '1px solid rgba(255,255,255,.15)';
+    }
+
+    updateAutoPlayButton() {
+      const btn = this._popup.querySelector('#cv-autoplay-btn');
+      if (!btn) return;
+      const on = this._settings.get().autoPlay;
+      btn.textContent = on ? 'Play: ON' : 'Play: OFF';
       btn.style.background = on ? 'rgba(74,222,128,.16)' : 'rgba(255,255,255,.08)';
       btn.style.color = on ? '#4ade80' : '#94a3b8';
       btn.style.border = on ? '1px solid rgba(74,222,128,.38)' : '1px solid rgba(255,255,255,.15)';
@@ -3221,6 +3329,7 @@
       this.updateBadgeButtons();
       this.updateHumanButton();
       this.updateAutoMoveButton();
+      this.updateAutoPlayButton();
       this.updateEngineInfo();
       this.updateTopMovesList();
       if (this._cb.onRefreshStats) this._cb.onRefreshStats();
@@ -3291,6 +3400,8 @@
   let loopTimer = 0;
   let myTurnStartedAt = null;
   let pendingAutoMove = null;
+  let lastAutoPlayAt = 0;
+  let autoPlayTimer = 0;
   let lastOutcomeKey = null;
   let sessionWld = { win: 0, lose: 0, draw: 0 };
   const STABLE_FRAMES = 2;
@@ -3311,6 +3422,9 @@
       analysisManager.resetCache();
       autoMove.reset();
       pendingAutoMove = null;
+      cleanup.clearTimeout(autoPlayTimer);
+      autoPlayTimer = 0;
+      lastAutoPlayAt = 0;
       seenPlacement = null;
       lastAnalyzedPlacement = null;
       stableCount = 0;
@@ -3351,10 +3465,41 @@
         stableCount = STABLE_FRAMES;
         processBoard(true);
       }
+    },
+    onAutoPlayToggle: (on) => {
+      if (!on) {
+        cleanup.clearTimeout(autoPlayTimer);
+        autoPlayTimer = 0;
+      } else {
+        lastAutoPlayAt = 0;
+        processBoard(false);
+      }
     }
   });
 
+  function scheduleAutoPlayClick() {
+    if (!settings.get().autoPlay || paused || cleanup.stopped) return;
+    const now = Date.now();
+    if (autoPlayTimer || now - lastAutoPlayAt < 3500) return;
+    const delay = 850 + Math.random() * 550;
+    autoPlayTimer = cleanup.setTimeout(() => {
+      autoPlayTimer = 0;
+      if (!settings.get().autoPlay || paused || cleanup.stopped) return;
+      if (boardDetector.clickNewGameButton()) {
+        lastAutoPlayAt = Date.now();
+        pendingAutoMove = null;
+        lastAnalyzedPlacement = null;
+        seenPlacement = null;
+        stableCount = 0;
+        boardDetector.resetClockTracking();
+        ui.setStatus('Auto Play: cari game baru…');
+      }
+    }, delay);
+  }
+
   cleanup.onDispose(() => {
+    cleanup.clearTimeout(autoPlayTimer);
+    autoPlayTimer = 0;
     autoMove.setEnabled(false);
     analysisManager.cancelActive();
     ui.dispose();
@@ -3385,6 +3530,7 @@
       }
       boardDetector.resetClockTracking();
       ui.setStatus(gameRes.label);
+      scheduleAutoPlayClick();
       return;
     }
 
@@ -3478,6 +3624,7 @@
       if (outKey !== lastOutcomeKey) { lastOutcomeKey = outKey; sessionWld[out]++; }
       ui.updateOutcome(out, sessionWld);
       ui.setStatus(out === 'win' ? 'WIN • Checkmate' : 'LOSE • Checkmate');
+      scheduleAutoPlayClick();
       return;
     }
     if (sync.status && sync.status.stalemate) {
@@ -3488,6 +3635,7 @@
       if (outKey !== lastOutcomeKey) { lastOutcomeKey = outKey; sessionWld.draw++; }
       ui.updateOutcome('draw', sessionWld);
       ui.setStatus('DRAW • Stalemate');
+      scheduleAutoPlayClick();
       return;
     }
     if (lastOutcomeKey) {
@@ -3623,6 +3771,7 @@
   ui.updateBadgeButtons();
   ui.updateHumanButton();
   ui.updateAutoMoveButton();
+  ui.updateAutoPlayButton();
   if (settings.get().autoMove) autoMove.setEnabled(true);
   ui.updatePersona(analysisManager.getPersona());
   ui.updateHumanCheck(humanCheck.getSummary());
