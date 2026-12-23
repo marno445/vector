@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         VECTOR Chess Analyzer (Local Stockfish)
 // @namespace    vector-chess-local
-// @version      2.8.5
+// @version      2.8.8
 // @description  Chess analysis overlay with Local Stockfish (127.0.0.1:8787), Auto Move, and Auto Play
 // @match        https://www.chess.com/*
 // @match        https://chess.com/*
 // @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
 // @connect      127.0.0.1
 // @connect      localhost
 // @connect      www.chessdb.cn
@@ -830,19 +831,24 @@
           const r = el.getBoundingClientRect();
           const x = r.left + r.width / 2;
           const y = r.top + r.height / 2;
-          const base = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, button: 0 };
+          const pageWin = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
+          const PtrCtor = pageWin.PointerEvent || (typeof PointerEvent === 'function' ? PointerEvent : null);
+          const MouseCtor = pageWin.MouseEvent || MouseEvent;
+          const base = { bubbles: true, cancelable: true, composed: true, view: pageWin, clientX: x, clientY: y, button: 0 };
           try {
-            if (typeof PointerEvent === 'function') {
-              el.dispatchEvent(new PointerEvent('pointerdown', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 1, which: 1 }));
+            if (PtrCtor) {
+              el.dispatchEvent(new PtrCtor('pointerdown', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 1, which: 1 }));
             }
-            el.dispatchEvent(new MouseEvent('mousedown', { ...base, buttons: 1, which: 1 }));
-            if (typeof PointerEvent === 'function') {
-              el.dispatchEvent(new PointerEvent('pointerup', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 0, which: 1 }));
+            el.dispatchEvent(new MouseCtor('mousedown', { ...base, buttons: 1, which: 1 }));
+            if (PtrCtor) {
+              el.dispatchEvent(new PtrCtor('pointerup', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 0, which: 1 }));
             }
-            el.dispatchEvent(new MouseEvent('mouseup', { ...base, buttons: 0, which: 1 }));
-            el.dispatchEvent(new MouseEvent('click', base));
+            el.dispatchEvent(new MouseCtor('mouseup', { ...base, buttons: 0, which: 1 }));
+            el.dispatchEvent(new MouseCtor('click', base));
             if (typeof el.click === 'function') el.click();
-          } catch (_) {}
+          } catch (_) {
+            try { if (typeof el.click === 'function') el.click(); } catch (__) {}
+          }
           return true;
         };
 
@@ -868,8 +874,8 @@
           '.game-over-buttons-component'
         ];
         const excludeRe = /tanding ulang|rematch|ulasan|review|bagikan|share|analisis|analysis|batal|cancel|tutup|close/i;
-        const newGameRe = /(baru|new|main lagi|play again)/i;
-        const timeCtrlRe = /\d+\s*(\+\s*\d+|min|menit|sec|detik|jam|hr|m)/i;
+        const newGameRe = /(\bbaru\b|\bnew\b|\bmain lagi\b|\bplay again\b)/i;
+        const timeCtrlRe = /\d+\s*(\+\s*\d+|min|menit|sec|detik|jam|hr|\bm\b)/i;
 
         for (const mSel of modalSelectors) {
           const modals = document.querySelectorAll(mSel);
@@ -894,6 +900,17 @@
               if (newGameRe.test(txt) || timeCtrlRe.test(txt)) return dispatchFullClick(btn);
             }
           }
+        }
+
+        // 3. Global fallback for custom modal wrappers (requires both time control AND Baru/New)
+        const allBtns = document.querySelectorAll('button, a, [role="button"]');
+        for (let k = 0; k < allBtns.length; k++) {
+          const btn = allBtns[k];
+          if (!isVisible(btn)) continue;
+          if (btn.closest && btn.closest('#cv-panel')) continue;
+          const txt = (btn.textContent || '').replace(/\s+/g, ' ').trim();
+          if (!txt || txt.length > 40 || excludeRe.test(txt)) continue;
+          if (newGameRe.test(txt) && timeCtrlRe.test(txt)) return dispatchFullClick(btn);
         }
       } catch (e) {
         this._errors.capture('AUTO_PLAY_CLICK', e);
@@ -1608,7 +1625,8 @@
     }
     async query(fen, signal, timeoutMs = 900, options = {}) {
       const fastMode = Boolean(options && options.fastMode);
-      const movetime = fastMode ? 85 : 170;
+      const turbo = Boolean(options && options.turbo);
+      const movetime = turbo ? 45 : (fastMode ? 110 : 220);
       const elo = (options && Number.isFinite(Number(options.elo))) ? Math.round(Number(options.elo)) : '';
       const url = `${this.baseUrl}/eval?fen=${encodeURIComponent(fen)}&multipv=3&movetime=${movetime}` + (elo ? `&elo=${elo}` : '');
       let json;
@@ -1697,21 +1715,27 @@
       // 0-delay priority: local Termux Stockfish API (http://127.0.0.1:8787)
       if (!this._isCoolingDown(this._localSf.name)) {
         try {
-          const sfRes = await this._localSf.query(fen, signal, options && options.fastMode ? 750 : 1200, options);
+          const sfTimeout = options && options.fastMode ? 1800 : 2800;
+          const sfRes = await this._localSf.query(fen, signal, sfTimeout, options);
           if (sfRes && sfRes.moves && sfRes.moves.length) {
             this._recordSuccess(this._localSf.name);
             this.connectionState = 'online';
             this.lastSource = sfRes.source;
             this.lastDepth = sfRes.depth || 10;
             this.lastLatency = Date.now() - t0;
+            this.lastError = null;
             return sfRes;
           }
         } catch (err) {
           if (signal && signal.aborted) throw new DOMException('aborted', 'AbortError');
-          // Brief cooldown so we don't stall every move if local server isn't running
           const streak = (this._failStreak.get(this._localSf.name) || 0) + 1;
           this._failStreak.set(this._localSf.name, streak);
-          this._cooldownUntil.set(this._localSf.name, Date.now() + (streak >= 2 ? 12000 : 4000));
+          this.lastError = `LocalSF: ${(err && err.message) || 'offline'}`;
+          // Keep retrying local server frequently (2s cooldown) so it latches back on quickly
+          this._cooldownUntil.set(this._localSf.name, Date.now() + 2000);
+          if (typeof console !== 'undefined' && console.warn) {
+            console.warn('[VECTOR:LOCAL_SF]', this.lastError);
+          }
         }
       }
 
@@ -1844,16 +1868,16 @@
     const t = Math.max(0, Math.min(1, (elo - 400) / 2400));
     const styles = ['aggressive', 'positional', 'tactical', 'balanced'];
     const style = styles[Math.floor(Math.random() * styles.length)];
-    // Realistic human-like variance: avoid spamming Top-1 while keeping solid play
-    const blunderRate = Math.max(0.04, Math.pow(1 - t, 1.55) * 0.28);
-    const inaccuracyRate = Math.max(0.28, 0.34 + Math.pow(1 - t, 1.2) * 0.34);
+    // Smarter human-like calibration: strong tactical discipline with natural positional variety
+    const blunderRate = Math.max(0.015, Math.pow(1 - t, 1.8) * 0.16);
+    const inaccuracyRate = Math.max(0.20, 0.24 + Math.pow(1 - t, 1.3) * 0.28);
     return {
       blunderRate,
       inaccuracyRate,
       style,
       aggression: style === 'aggressive' ? 0.7 : (style === 'tactical' ? 0.8 : 0.3 + Math.random() * 0.3),
       speed: 0.68 + Math.random() * 0.52,
-      variety: 0.58 + Math.random() * 0.34,
+      variety: 0.48 + Math.random() * 0.32,
       timeConsistency: 0.14 + Math.random() * 0.22
     };
   }
@@ -1884,35 +1908,67 @@
     const pCount = Object.keys(map || {}).length;
     const phaseMult = pCount > 26 ? 0.52 : (pCount > 10 ? 1.05 : 0.85);
     const base = 620 * persona.speed;
-    const recentAvg = recentTimes.length ? recentTimes.reduce((a, b) => a + b, 0) / recentTimes.length : base;
+    const recentAvg = recentTimes.length
+      ? recentTimes.reduce((a, b) => a + b, 0) / recentTimes.length
+      : base;
     const pull = persona.timeConsistency * 0.22;
     let target = (base * (0.85 + complexity * 1.9) * phaseMult) * (1 - pull) + recentAvg * pull;
     target *= 0.48 + Math.random() * 0.92;
-    // Mix quick intuitive moves and occasional short pauses for natural human rhythm
+
+    // Ritme natural: kadang cepat, kadang jeda
     if (complexity < 0.42 && Math.random() < 0.28) target = 180 + Math.random() * 240;
     if (complexity > 0.58 && Math.random() < 0.18) target *= 1.45 + Math.random() * 0.65;
 
-    // Faster ceiling + clock-aware speed scaling so low time never causes flagging
     let minMs = 160;
-    let maxMs = 3400;
+    let maxMs = 4200;
+
     if (clockSeconds !== null && Number.isFinite(clockSeconds)) {
-      if (clockSeconds <= 15) {
-        target *= 0.18;
+      // Budget proporsional: jangan habiskan >55% jam untuk sisa langkah
+      const remainingOwnMoves = Math.max(6, Math.round(pCount * 0.9));
+      const budgetCap = Math.max(
+        120,
+        (clockSeconds * 1000 * 0.55) / remainingOwnMoves * 2.2
+      );
+
+      if (clockSeconds <= 10) {
+        // DARURAT: langsung gerak
+        target = Math.min(target, 90 + Math.random() * 60);
+        minMs = 40;
+        maxMs = Math.min(budgetCap, 180);
+      } else if (clockSeconds <= 25) {
+        // Sangat rendah (bullet akhir)
+        target *= 0.28;
         minMs = 80;
-        maxMs = 220;
-      } else if (clockSeconds <= 35) {
-        target *= 0.34;
-        minMs = 120;
-        maxMs = 480;
-      } else if (clockSeconds <= 90) {
-        target *= 0.58;
-        minMs = 180;
-        maxMs = 1200;
-      } else if (clockSeconds <= 180) {
-        target *= 0.80;
-        maxMs = 2400;
+        maxMs = Math.min(budgetCap, 500);
+        if (Math.random() < 0.25) target = Math.min(maxMs, target + 250 + Math.random() * 350);
+      } else if (clockSeconds <= 60) {
+        // Rendah (game 30 detik / 1 menit): cepat + kadang mikir
+        target *= 0.35;
+        minMs = 110;
+        maxMs = Math.min(budgetCap, 800);
+        if (Math.random() < 0.22) target = Math.min(maxMs, target + 300 + Math.random() * 500);
+      } else if (clockSeconds <= 120) {
+        // Sedang (2 menit): pace natural
+        minMs = 160;
+        maxMs = Math.min(budgetCap, 2200);
+      } else if (clockSeconds <= 240) {
+        // Santai (3 menit): jeda panjang OK
+        minMs = 200;
+        maxMs = Math.min(budgetCap, 3500);
+        if (Math.random() < 0.30 && complexity > 0.35) {
+          target *= 1.35 + Math.random() * 0.65;
+        }
+      } else {
+        // Sangat santai (4+ menit)
+        target *= 1.15;
+        minMs = 200;
+        maxMs = Math.min(budgetCap, 5000);
+        if (Math.random() < 0.25 && complexity > 0.35) {
+          target *= 1.35 + Math.random() * 0.65;
+        }
       }
     }
+
     return Math.max(minMs, Math.min(maxMs, Math.round(target)));
   }
 
@@ -1972,28 +2028,87 @@
       if (lines.length === 1) return lines[0];
       lines.forEach(l => { if (typeof l.win !== 'number') l.win = winProb(l.cp || 0); });
       const best = lines[0], p = this._persona;
-      // Occasional human mistake / oversight scaled by Elo
-      if (Math.random() < p.blunderRate && lines.length >= 3) {
-        const pool = lines.slice(1, Math.min(7, lines.length));
-        const tactical = pool.filter(l => isTacticalMove(l.move, map));
-        const pick = (tactical.length && Math.random() < p.aggression + 0.15) ? tactical : pool;
-        return pick[Math.floor(Math.random() * pick.length)];
+      const elo = this._settings.get().elo;
+      const t = Math.max(0, Math.min(1, (elo - 400) / 2400));
+
+      const scored = lines.map((l, i) => ({
+        line: l,
+        idx: i,
+        drop: Math.max(0, best.win - l.win),
+        cpLoss: Math.max(0, (best.cp || 0) - (l.cp || 0)),
+        tactical: isTacticalMove(l.move, map)
+      }));
+
+      const winNow = best.win;
+      const positionWinning = winNow >= 65;
+      const positionLosing = winNow <= 35;
+
+      // Mate: 1-2 selalu, 3-4 di elo tinggi, kadang miss di elo rendah
+      if (best.cp >= 9000) {
+        const mateIn = Math.max(1, Math.round((10000 - Math.abs(best.cp)) / 10));
+        if (mateIn <= 2) return best;
+        if (mateIn <= 4 && elo >= 1700) return best;
+        const missProb = Math.max(0, (1700 - elo) / 6000);
+        if (Math.random() < missProb) {
+          const alt = scored.slice(1).find(s => s.cpLoss < 300);
+          if (alt) return alt.line;
+        }
+        return best;
       }
-      // Natural inaccuracy (keeps Top-1% and ACPL closer to human range without throwing games)
-      if (Math.random() < p.inaccuracyRate && lines.length >= 2) {
-        const maxWinDrop = 6 + p.variety * 10;
-        const cands = lines.slice(1).filter(l => (best.win - l.win) <= maxWinDrop);
-        if (cands.length >= 1) return weightedPickByWin(cands, p.variety + 0.35);
-        return lines[1];
-      }
-      // Even on normal turns, mix close alternative moves rather than spamming #1
-      if (lines.length >= 2) {
-        const closePool = lines.slice(0, Math.min(4, lines.length)).filter(l => (best.win - l.win) <= 4.5);
-        if (closePool.length >= 2 && Math.random() < 0.58) {
-          const alts = closePool.slice(1);
-          return weightedPickByWin(alts, p.variety + 0.3);
+
+      // Kalah: main tactical untuk komplikasi
+      if (positionLosing) {
+        const gambles = scored.slice(1).filter(s => s.tactical && s.drop <= 18);
+        if (gambles.length && Math.random() < 0.30 + p.aggression * 0.20) {
+          return gambles[Math.floor(Math.random() * gambles.length)].line;
         }
       }
+
+      // === JAGO tapi MANUSIAWI ===
+      const blunderBase = Math.max(0.006, Math.pow(1 - t, 2.0) * 0.14);
+      const mistakeBase = Math.max(0.03,  Math.pow(1 - t, 1.6) * 0.24);
+      const inaccBase   = Math.max(0.22,  0.32 + Math.pow(1 - t, 1.1) * 0.30);
+      const varietyBase = 0.35 + p.variety * 0.20;
+
+      // Winning guard: extra konservatif kalau udah menang
+      const blunderRate = positionWinning ? blunderBase * 0.25 : blunderBase;
+      const mistakeRate = positionWinning ? mistakeBase * 0.50 : mistakeBase;
+      const inaccRate   = positionWinning ? inaccBase * 0.70 : inaccBase;
+
+      // 1) Blunder ringan (drop 8-15% win) — TIDAK hang piece
+      if (Math.random() < blunderRate) {
+        const cands = scored.slice(1).filter(s => s.drop >= 8 && s.drop <= 15);
+        if (cands.length) {
+          const tactical = cands.filter(s => s.tactical);
+          const pick = (tactical.length && Math.random() < 0.45) ? tactical : cands;
+          return pick[Math.floor(Math.random() * pick.length)].line;
+        }
+      }
+
+      // 2) Mistake (drop 4-10% win)
+      if (Math.random() < mistakeRate) {
+        const cands = scored.slice(1).filter(s => s.drop >= 4 && s.drop <= 10);
+        if (cands.length) {
+          return weightedPickByWin(cands.map(s => s.line), p.variety + 0.10);
+        }
+      }
+
+      // 3) Inaccuracy (drop 1.5-5% win)
+      if (Math.random() < inaccRate) {
+        const cands = scored.slice(1).filter(s => s.drop >= 1.5 && s.drop <= 5);
+        if (cands.length) {
+          return weightedPickByWin(cands.map(s => s.line), p.variety + 0.15);
+        }
+      }
+
+      // 4) Variety (drop <= 2.5% win)
+      if (Math.random() < varietyBase) {
+        const cands = scored.slice(1).filter(s => s.drop <= 2.5);
+        if (cands.length) {
+          return weightedPickByWin(cands.map(s => s.line), p.variety + 0.20);
+        }
+      }
+
       return best;
     }
 
@@ -2032,7 +2147,7 @@
             onStatus(thinkMsgs[Math.floor(Math.random() * thinkMsgs.length)]);
           }
           // Call API immediately with zero artificial pre-delay (overlaps network latency with thinking time)
-          const res = await this._engine.query(fen, controller.signal, { fastMode, elo: cfg.elo });
+          const res = await this._engine.query(fen, controller.signal, { fastMode, elo: cfg.elo, turbo: !cfg.humanTiming });
           if (myToken !== this._token || this._cleanup.stopped) return { ok: false, stale: true, moves: [] };
           const legal = this._core.filterLegalMoves(fen, res.moves);
           if (!legal.length) {
@@ -2055,8 +2170,12 @@
         const ordered = [picked, ...rawMoves.filter(l => l.move !== picked.move).map(m => ({ ...m }))].slice(0, 3);
         ordered.forEach(l => { l.win = winProb(l.cp || 0); l.pct = Math.round(l.win); l.cpLabel = formatCp(l.cp || 0); });
 
-        if (cfg.humanTiming) {
-          const targetMs = computeThinkTime(computeComplexity(ordered, map), map, this._persona, this._recentTimes, clockSeconds);
+        const criticalClock = clockSeconds !== null && clockSeconds <= 3;
+        if (cfg.humanTiming && !criticalClock) {
+          const targetMs = computeThinkTime(
+            computeComplexity(ordered, map), map,
+            this._persona, this._recentTimes, clockSeconds
+          );
           const waitMs = Math.max(0, targetMs - (Date.now() - t0));
           if (waitMs > 0) await sleepAbortable(waitMs, controller.signal);
           this._recentTimes.push(targetMs);
@@ -2139,16 +2258,33 @@
 
     _dispatch(target, type, props) {
       if (!target || typeof target.dispatchEvent !== 'function') return;
+      const pageWin = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
+      const PtrCtor = pageWin.PointerEvent || (typeof PointerEvent === 'function' ? PointerEvent : null);
+      const MouseCtor = pageWin.MouseEvent || MouseEvent;
       try {
-        const base = { bubbles: true, cancelable: true, composed: true, view: window, ...props };
-        if (type.startsWith('pointer') && typeof PointerEvent === 'function') {
-          target.dispatchEvent(new PointerEvent(type, {
+        const base = { bubbles: true, cancelable: true, composed: true, view: pageWin, ...props };
+        if (type.startsWith('pointer') && PtrCtor) {
+          target.dispatchEvent(new PtrCtor(type, {
             pointerId: 1, pointerType: 'mouse', isPrimary: true, ...base
           }));
         } else {
-          target.dispatchEvent(new MouseEvent(type, base));
+          target.dispatchEvent(new MouseCtor(type, base));
         }
-      } catch (_) {}
+      } catch (e) {
+        // Fallback without view property in case browser sandbox rejects view
+        try {
+          const fallback = { bubbles: true, cancelable: true, composed: true, ...props };
+          if (type.startsWith('pointer') && typeof PointerEvent === 'function') {
+            target.dispatchEvent(new PointerEvent(type, {
+              pointerId: 1, pointerType: 'mouse', isPrimary: true, ...fallback
+            }));
+          } else {
+            target.dispatchEvent(new MouseEvent(type, fallback));
+          }
+        } catch (e2) {
+          this._errors.capture('AUTO_MOVE_DISPATCH', e2, { type });
+        }
+      }
     }
 
     // ---------- Coordinate helpers ----------
@@ -2263,13 +2399,36 @@
 
     // ---------- Pre-move delay scaled to remaining clock ----------
     _computePreMoveDelay(clockSeconds) {
+      if (!this._settings.get().humanTiming) return 0;
       if (clockSeconds !== null && Number.isFinite(clockSeconds)) {
-        if (clockSeconds <= 15) return 50 + Math.random() * 80;
-        if (clockSeconds <= 35) return 90 + Math.random() * 120;
-        if (clockSeconds <= 90) return 140 + Math.random() * 180;
+        if (clockSeconds <= 10) return 25 + Math.random() * 45;
+        if (clockSeconds <= 25) return 45 + Math.random() * 70;
+        if (clockSeconds <= 60) return 70 + Math.random() * 110;
+        if (clockSeconds <= 120) return 130 + Math.random() * 180;
+        if (clockSeconds <= 240) return 200 + Math.random() * 250;
+        return 280 + Math.random() * 380;
       }
-      // Short beat after arrows appear (think-time pacing already handled by AnalysisManager)
       return 180 + Math.random() * 220;
+    }
+
+    async _turboClickMove(fromSq, toSq) {
+      const fromEl = this._findPieceElement(fromSq);
+      const toEl = this._findTargetElement(toSq);
+      if (!fromEl || !toEl) return false;
+      const fc = this._getSquareCoords(fromSq);
+      const tc = this._getSquareCoords(toSq);
+      if (!fc || !tc) return false;
+      const tap = (el, x, y) => {
+        const p = { clientX: x, clientY: y, button: 0 };
+        this._dispatch(el, 'pointerdown', { ...p, buttons: 1, which: 1 });
+        this._dispatch(el, 'mousedown',   { ...p, buttons: 1, which: 1 });
+        this._dispatch(el, 'pointerup',   { ...p, buttons: 0, which: 1 });
+        this._dispatch(el, 'mouseup',     { ...p, buttons: 0, which: 1 });
+        this._dispatch(el, 'click', p);
+      };
+      tap(fromEl, fc.x, fc.y);
+      tap(toEl, tc.x, tc.y);
+      return true;
     }
 
     // ---------- Drag execution ----------
@@ -2319,10 +2478,12 @@
         const x = fx + (tx - fx) * e + (Math.random() - 0.5) * 2.4 + (i === steps ? overshoot : 0);
         const y = fy + (ty - fy) * e + (Math.random() - 0.5) * 2.4;
         const mp = { clientX: x, clientY: y, buttons: 1, which: 1 };
-        this._dispatch(document, 'pointermove', mp);
-        this._dispatch(window,   'pointermove', mp);
-        this._dispatch(document, 'mousemove',   mp);
-        this._dispatch(window,   'mousemove',   mp);
+        const pageWin = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
+        const pageDoc = pageWin.document || document;
+        this._dispatch(pageDoc, 'pointermove', mp);
+        this._dispatch(pageWin, 'pointermove', mp);
+        this._dispatch(pageDoc, 'mousemove',   mp);
+        this._dispatch(pageWin, 'mousemove',   mp);
         await this._sleep(fast ? 4 + Math.random() * 6 : 6 + Math.random() * 9);
       }
 
@@ -2331,12 +2492,14 @@
       // Release on target element + document + window
       const releaseEl = this._findTargetElement(toSq) || targetEl;
       const fp = { clientX: tx, clientY: ty, buttons: 0, button: 0, which: 1 };
+      const pageWin = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
+      const pageDoc = pageWin.document || document;
       this._dispatch(releaseEl, 'pointerup', fp);
-      this._dispatch(document,  'pointerup', fp);
-      this._dispatch(window,    'pointerup', fp);
+      this._dispatch(pageDoc,   'pointerup', fp);
+      this._dispatch(pageWin,   'pointerup', fp);
       this._dispatch(releaseEl, 'mouseup',   fp);
-      this._dispatch(document,  'mouseup',   fp);
-      this._dispatch(window,    'mouseup',   fp);
+      this._dispatch(pageDoc,   'mouseup',   fp);
+      this._dispatch(pageWin,   'mouseup',   fp);
       this._dispatch(releaseEl, 'click', { clientX: tx, clientY: ty, button: 0 });
       await this._sleep(fast ? 20 + Math.random() * 20 : 28 + Math.random() * 32);
 
@@ -2506,17 +2669,52 @@
       this._lastAt = Date.now();
       this._lastMoveUci = uci;
 
+      const turbo = !this._settings.get().humanTiming;
+
       try {
-        await this._sleep(this._computePreMoveDelay(clockSeconds));
+        const preDelay = this._computePreMoveDelay(clockSeconds);
+        if (preDelay > 0) await this._sleep(preDelay);
         if (this._isStale(token, expectedPlacement)) return false;
 
-        // Strategy 1: full drag
-        await this._dragMove(from, to, token, expectedPlacement, clockSeconds);
-        await this._sleep(140);
+        // === Mode darurat: jam <= 15 detik → langsung turbo click walau humanTiming ON ===
+        const emergencyTurbo = clockSeconds !== null && clockSeconds <= 15
+          && this._settings.get().humanTiming;
+
+        if (emergencyTurbo) {
+          await this._turboClickMove(from, to);
+          await this._sleep(20);
+          if (this.hasPromotionDialog() || (promo && !this._getPieceAt(from))) {
+            await this._selectPromotion(promo || 'q', myColor);
+          }
+          if (this._didMoveSucceed(from, to, movingPiece, promo)) {
+            this._failCount = 0;
+            return true;
+          }
+          // Kalau turbo gagal, lanjut ke drag biasa di bawah
+        }
+
+        if (turbo) {
+          // Turbo path: instant 2-click move (minimal latency)
+          await this._turboClickMove(from, to);
+          await this._sleep(28);
+          if (this.hasPromotionDialog() || (promo && !this._getPieceAt(from))) {
+            await this._selectPromotion(promo || 'q', myColor);
+            await this._sleep(25);
+          }
+          if (this._didMoveSucceed(from, to, movingPiece, promo)) {
+            this._failCount = 0;
+            return true;
+          }
+          if (this._isStale(token, expectedPlacement)) return false;
+        }
+
+        // Strategy 1: full drag (primary when Human: ON, fallback when turbo click missed)
+        await this._dragMove(from, to, token, expectedPlacement, turbo ? 1 : clockSeconds);
+        await this._sleep(turbo ? 35 : 140);
 
         if (this.hasPromotionDialog() || (promo && !this._getPieceAt(from))) {
           await this._selectPromotion(promo || 'q', myColor);
-          await this._sleep(100);
+          await this._sleep(turbo ? 30 : 100);
         }
 
         if (this._didMoveSucceed(from, to, movingPiece, promo)) {
@@ -2528,9 +2726,9 @@
         if (this._isStale(token, expectedPlacement)) return false;
 
         // Strategy 2: click-to-move fallback
-        await this._sleep(60 + Math.random() * 80);
-        await this._clickMove(from, to, token, expectedPlacement, clockSeconds);
-        await this._sleep(140);
+        await this._sleep(turbo ? 20 : (60 + Math.random() * 80));
+        await this._clickMove(from, to, token, expectedPlacement, turbo ? 1 : clockSeconds);
+        await this._sleep(turbo ? 35 : 140);
 
         if (this.hasPromotionDialog() || (promo && !this._getPieceAt(from))) {
           await this._selectPromotion(promo || 'q', myColor);
@@ -2564,7 +2762,7 @@
         this._errors.capture('AUTO_MOVE_EXEC', e, { uciMove: uci });
         return false;
       } finally {
-        this._cleanup.setTimeout(() => { this._busy = false; }, 250);
+        this._cleanup.setTimeout(() => { this._busy = false; }, turbo ? 35 : 250);
       }
     }
   }
@@ -3613,6 +3811,9 @@
         stableCount = 0;
         boardDetector.resetClockTracking();
         ui.setStatus('Auto Play: cari game baru…');
+      } else {
+        // Button might still be rendering — retry shortly
+        lastAutoPlayAt = Date.now() - 2900;
       }
     }, delay);
   }
@@ -3678,8 +3879,9 @@
     }
 
     const currentClock = boardDetector.readMyClockSeconds();
+    const turboMode = !settings.get().humanTiming;
     const isFastClock = currentClock !== null && currentClock <= 65;
-    const neededStable = isFastClock ? 1 : STABLE_FRAMES;
+    const neededStable = turboMode ? 0 : (isFastClock ? 1 : STABLE_FRAMES);
     if (!force && stableCount < neededStable) return;
 
     const myColor = boardDetector.isFlipped() ? 'b' : 'w';
@@ -3837,8 +4039,9 @@
 
   function scheduleDebouncedCheck() {
     cleanup.clearTimeout(debounceTimer);
+    const turboMode = !settings.get().humanTiming;
     const clk = boardDetector.readMyClockSeconds();
-    const wait = (clk !== null && clk <= 65) ? 40 : 100;
+    const wait = turboMode ? 10 : ((clk !== null && clk <= 65) ? 40 : 100);
     debounceTimer = cleanup.setTimeout(() => processBoard(false), wait);
   }
 
@@ -3860,8 +4063,9 @@
       tickNum++;
       if (tickNum % 3 === 0) ui.updateProfile(boardDetector.detectProfile());
       processBoard(false);
+      const turboMode = !settings.get().humanTiming;
       const clk = boardDetector.readMyClockSeconds();
-      const interval = (clk !== null && clk <= 65) ? 200 : 420;
+      const interval = turboMode ? 80 : ((clk !== null && clk <= 65) ? 200 : 420);
       loopTimer = cleanup.setTimeout(step, interval);
     };
     loopTimer = cleanup.setTimeout(step, 400);
