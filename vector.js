@@ -732,9 +732,100 @@
       return Boolean(this._clockStarted);
     }
 
+    /**
+     * Strict gate: returns true ONLY when the user's own (bottom) clock is actively running.
+     * Prevents analysis and auto-move when the timer is stopped, paused, not started, or
+     * when the opponent's clock is running.
+     */
+    isMyClockRunning(mySec, oppSec) {
+      const now = Date.now();
+      const my = mySec !== undefined ? mySec : this.readMyClockSeconds();
+      const opp = oppSec !== undefined ? oppSec : this.readOpponentClockSeconds();
+
+      if (!this._myClockState) {
+        this._myClockState = {
+          lastMy: null,
+          lastMyDropAt: 0,
+          lastOpp: null,
+          lastOppDropAt: 0,
+          turnOnAt: 0,
+          lastClockTurn: null
+        };
+      }
+      const st = this._myClockState;
+
+      // Track real clock decrements for both players
+      if (my !== null && Number.isFinite(my)) {
+        if (st.lastMy !== null) {
+          if (my < st.lastMy - 0.01) {
+            st.lastMyDropAt = now;
+          } else if (my > st.lastMy + 0.01) {
+            // Increment added or new game reset
+            st.lastMyDropAt = 0;
+          }
+        }
+        st.lastMy = my;
+      }
+
+      if (opp !== null && Number.isFinite(opp)) {
+        if (st.lastOpp !== null) {
+          if (opp < st.lastOpp - 0.01) {
+            st.lastOppDropAt = now;
+          } else if (opp > st.lastOpp + 0.01) {
+            st.lastOppDropAt = 0;
+          }
+        }
+        st.lastOpp = opp;
+      }
+
+      // No valid bottom clock or timer already hit zero
+      if (my === null || !Number.isFinite(my) || my <= 0) {
+        st.turnOnAt = 0;
+        st.lastClockTurn = false;
+        return false;
+      }
+
+      const clockTurn = this.isMyTurnByClock();
+      if (clockTurn !== st.lastClockTurn) {
+        st.lastClockTurn = clockTurn;
+        st.turnOnAt = clockTurn === true ? now : 0;
+      }
+
+      // Explicitly opponent's turn on DOM clock -> never analyze/move
+      if (clockTurn === false) {
+        return false;
+      }
+
+      const myRecentlyDropped = st.lastMyDropAt > 0 && (now - st.lastMyDropAt) <= 2400;
+      const oppRecentlyDropped = st.lastOppDropAt > 0 && (now - st.lastOppDropAt) <= 1800;
+
+      // DOM explicitly highlights our bottom clock as active turn
+      if (clockTurn === true) {
+        // Immediate response on a fresh turn switch (<= 1.3s grace before first integer tick),
+        // then require actual clock decrement so frozen/paused/ended timers never trigger moves.
+        const withinFreshGrace = st.turnOnAt > 0 && (now - st.turnOnAt) <= 1300;
+        return myRecentlyDropped || withinFreshGrace;
+      }
+
+      // Fallback when active-turn CSS class is unavailable:
+      // only allow if OUR clock is actively ticking down and opponent's is not ticking more recently
+      if (myRecentlyDropped && (!oppRecentlyDropped || st.lastMyDropAt >= st.lastOppDropAt)) {
+        return true;
+      }
+      return false;
+    }
+
     resetClockTracking() {
       this._clockTrack = null;
       this._clockStarted = false;
+      this._myClockState = {
+        lastMy: null,
+        lastMyDropAt: 0,
+        lastOpp: null,
+        lastOppDropAt: 0,
+        turnOnAt: 0,
+        lastClockTurn: null
+      };
     }
 
     /**
@@ -3243,6 +3334,7 @@
       this._cleanup = cleanupManager;
       this._errors = errorHandler;
       this._onAutoDisabled = typeof callbacks.onAutoDisabled === 'function' ? callbacks.onAutoDisabled : null;
+      this._isMyClockRunning = typeof callbacks.isMyClockRunning === 'function' ? callbacks.isMyClockRunning : null;
       this._enabled = false;
       this._busy = false;
       this._busyToken = 0;
@@ -3298,6 +3390,7 @@
 
     _isStale(token, expectedPlacement) {
       if (!this._enabled || this._cleanup.stopped || token !== this._activeToken) return true;
+      if (this._isMyClockRunning && !this._isMyClockRunning()) return true;
       if (expectedPlacement) {
         const rd = this._board.readPieces();
         if (!rd.ok) return true;
@@ -3736,6 +3829,7 @@
     // ---------- Public execute ----------
     async execute(uciMove, fen, clockSeconds = null) {
       if (!this._enabled || this._busy || this._cleanup.stopped) return false;
+      if (this._isMyClockRunning && !this._isMyClockRunning()) return false;
       const myColor = this._board.isFlipped() ? 'b' : 'w';
 
       // If a promotion popup is already open and stuck, resolve it immediately
@@ -4856,6 +4950,7 @@
   engineManager.setChessCore(chessCore);
   const analysisManager = new AnalysisManager(chessCore, engineManager, settings, cleanup, errors);
   const autoMove = new AutoMoveController(boardDetector, chessCore, settings, cleanup, errors, {
+    isMyClockRunning: () => boardDetector.isMyClockRunning(),
     onAutoDisabled: () => {
       settings.update({ autoMove: false });
       ui.updateAutoMoveButton('Auto: ERR');
@@ -4867,6 +4962,7 @@
   let loadingChessJs = false;
   let seenPlacement = null;
   let lastAnalyzedPlacement = null;
+  let lastSilentPlacement = null;
   let stableCount = 0;
   let debounceTimer = 0;
   let loopTimer = 0;
@@ -4900,6 +4996,7 @@
       lastAutoPlayAt = 0;
       seenPlacement = null;
       lastAnalyzedPlacement = null;
+      lastSilentPlacement = null;
       stableCount = 0;
       myTurnStartedAt = null;
       ui.clearArrows();
@@ -5034,6 +5131,10 @@
     }
 
     const currentClock = liveClockSec;
+    const oppClockSec = boardDetector.readOpponentClockSeconds();
+    const domInc = boardDetector.detectTimeControlIncrement();
+    analysisManager.observeClocks(liveClockSec, oppClockSec, domInc);
+
     const turboMode = !settings.get().humanTiming;
     const isFastClock = currentClock !== null && currentClock <= 65;
     const neededStable = turboMode ? 0 : (isFastClock ? 1 : STABLE_FRAMES);
@@ -5041,6 +5142,37 @@
 
     const myColor = boardDetector.isFlipped() ? 'b' : 'w';
     const clockTurn = boardDetector.isMyTurnByClock();
+    const myClockRunning = boardDetector.isMyClockRunning(liveClockSec, oppClockSec);
+
+    // Strict gate: never analyze or auto-move unless MY own clock is actively running
+    if (!myClockRunning) {
+      pendingAutoMove = null;
+      autoMove.cancelPending();
+      analysisManager.cancelActive();
+      ui.clearArrows();
+      ui.setStatus(clockTurn === false ? 'Menunggu lawan…' : 'Menunggu timer jalan…');
+      // Still allow FEN sync to keep move history up to date without marking position as analyzed
+      if (placement !== lastSilentPlacement) {
+        const silentSync = fenManager.syncPlacement(placement, rd.map, myColor);
+        if (silentSync && silentSync.moveApplied) {
+          ui.updateMoveHistory(fenManager.getMoveHistory());
+          const moverColor = silentSync.moveApplied.color || (silentSync.turn === 'w' ? 'b' : 'w');
+          if (moverColor === myColor) {
+            const moveTimeMs = myTurnStartedAt ? (Date.now() - myTurnStartedAt) : null;
+            humanCheck.recordPlayedMove({
+              uci: silentSync.uci,
+              lastEngineLines: analysisManager.getLastEngineLines(),
+              timeMs: moveTimeMs
+            });
+            ui.updateHumanCheck(humanCheck.getSummary());
+            myTurnStartedAt = null;
+          }
+        }
+        lastSilentPlacement = placement;
+      }
+      lastAnalyzedPlacement = null;
+      return;
+    }
 
     if (!force && placement === lastAnalyzedPlacement) {
       // Recover automatically if clock clearly highlights our turn while FEN turn got desynced
@@ -5051,7 +5183,7 @@
       } else {
         // Retry queued auto-move automatically once popup is closed / unblocked
         if (autoMove.isEnabled() && pendingAutoMove && pendingAutoMove.placement === placement && !autoMove.isBusy()) {
-          if (!ui.isPopupOpen() && !ui.isDragging()) {
+          if (!ui.isPopupOpen() && !ui.isDragging() && boardDetector.isMyClockRunning()) {
             autoMove.execute(pendingAutoMove.uci, pendingAutoMove.fen, currentClock).then(ok => {
               if (ok && pendingAutoMove && pendingAutoMove.placement === placement) {
                 pendingAutoMove = null;
@@ -5121,17 +5253,7 @@
       ui.updateOutcome(null, sessionWld);
     }
 
-    // Gate arrows: only show once either player's clock has started running
-    const oppClockSec = boardDetector.readOpponentClockSeconds();
-    const domInc = boardDetector.detectTimeControlIncrement();
-    analysisManager.observeClocks(liveClockSec, oppClockSec, domInc);
-    const clockRunning = boardDetector.isAnyClockRunning(liveClockSec, oppClockSec);
-    if (!clockRunning) {
-      analysisManager.cancelActive();
-      ui.clearArrows();
-      ui.setStatus('Menunggu timer jalan…');
-      return;
-    }
+    // My clock is already confirmed running by the strict gate above.
 
     if (sync.turn !== myColor) {
       lastAnalyzedPlacement = placement;
@@ -5180,12 +5302,22 @@
       return;
     }
 
-    // Re-check game state after async analysis so stale AutoMove never fires after game end
+    // Re-check game state & MY clock after async analysis so stale AutoMove never fires
     const postGameRes = boardDetector.detectGameResult();
     if (postGameRes && postGameRes.over) {
       autoMove.cancelPending();
       ui.clearArrows();
       ui.setStatus(postGameRes.label);
+      return;
+    }
+    const postMyClock = boardDetector.readMyClockSeconds();
+    const postOppClock = boardDetector.readOpponentClockSeconds();
+    if (!boardDetector.isMyClockRunning(postMyClock, postOppClock)) {
+      pendingAutoMove = null;
+      autoMove.cancelPending();
+      ui.clearArrows();
+      lastAnalyzedPlacement = null;
+      ui.setStatus(boardDetector.isMyTurnByClock() === false ? 'Menunggu lawan…' : 'Menunggu timer jalan…');
       return;
     }
 
@@ -5206,12 +5338,12 @@
     const clkStr = myClockSec !== null ? ` • ${Math.floor(myClockSec / 60)}:${String(Math.floor(myClockSec % 60)).padStart(2, '0')}` : '';
     ui.setStatus((sync.status && sync.status.inCheck ? 'Giliranmu (Skak!)' : 'Giliranmu') + clkStr);
 
-    if (autoMove.isEnabled() && finalMoves && finalMoves[0] && finalMoves[0].move) {
+    if (autoMove.isEnabled() && finalMoves && finalMoves[0] && finalMoves[0].move && boardDetector.isMyClockRunning(postMyClock, postOppClock)) {
       const choice = autoMove.selectCandidate(finalMoves, sync.status, result.context);
       const chosenMove = (choice && choice.move && choice.move.move) ? choice.move.move : finalMoves[0].move;
       pendingAutoMove = { uci: chosenMove, fen: sync.fen, placement, rank: choice ? choice.rank : 0, winDrop: choice ? choice.winDrop : 0 };
       if (!ui.isPopupOpen() && !ui.isDragging()) {
-        autoMove.execute(pendingAutoMove.uci, pendingAutoMove.fen, myClockSec).then(ok => {
+        autoMove.execute(pendingAutoMove.uci, pendingAutoMove.fen, postMyClock).then(ok => {
           if (ok && pendingAutoMove && pendingAutoMove.placement === placement) {
             pendingAutoMove = null;
           }
