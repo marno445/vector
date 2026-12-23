@@ -852,8 +852,8 @@
           '.game-over-buttons-component'
         ];
         const excludeRe = /tanding ulang|rematch|ulasan|review|bagikan|share|analisis|analysis|batal|cancel|tutup|close/i;
-        const newGameRe = /(baru|new|main lagi|play again)/i;
-        const timeCtrlRe = /\d+\s*(\+\s*\d+|min|menit|sec|detik|jam|hr|m)/i;
+        const newGameRe = /(Baru|new|main lagi|play again)/i;
+        const timeCtrlRe = /\d+\s*(\+\s*\d+|min|mnt|sec|detik|jam|hr|m)/i;
 
         for (const mSel of modalSelectors) {
           const modals = document.querySelectorAll(mSel);
