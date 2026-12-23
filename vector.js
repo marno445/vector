@@ -87,6 +87,12 @@
     autoMoveVariety: true,
     autoMoveAltChance: 0.28,
     autoMoveMaxWinDrop: 10,
+    autoMoveImperfect: true,
+    autoMoveInaccuracyChance: 0.18,
+    autoMoveMistakeChance: 0.10,
+    autoMoveBlunderChance: 0.05,
+    autoMoveMinSafeWinPct: 68,
+    autoMoveMinSafeCp: 120,
     personality: 'AUTO'
   });
 
@@ -325,6 +331,12 @@
       if (patch.autoMoveVariety !== undefined) next.autoMoveVariety = Boolean(patch.autoMoveVariety);
       if (patch.autoMoveAltChance !== undefined) next.autoMoveAltChance = this._clamp(patch.autoMoveAltChance, 0, 0.7, next.autoMoveAltChance);
       if (patch.autoMoveMaxWinDrop !== undefined) next.autoMoveMaxWinDrop = this._clamp(patch.autoMoveMaxWinDrop, 0, 25, next.autoMoveMaxWinDrop);
+      if (patch.autoMoveImperfect !== undefined) next.autoMoveImperfect = Boolean(patch.autoMoveImperfect);
+      if (patch.autoMoveInaccuracyChance !== undefined) next.autoMoveInaccuracyChance = this._clamp(patch.autoMoveInaccuracyChance, 0, 0.6, next.autoMoveInaccuracyChance);
+      if (patch.autoMoveMistakeChance !== undefined) next.autoMoveMistakeChance = this._clamp(patch.autoMoveMistakeChance, 0, 0.4, next.autoMoveMistakeChance);
+      if (patch.autoMoveBlunderChance !== undefined) next.autoMoveBlunderChance = this._clamp(patch.autoMoveBlunderChance, 0, 0.25, next.autoMoveBlunderChance);
+      if (patch.autoMoveMinSafeWinPct !== undefined) next.autoMoveMinSafeWinPct = this._clamp(patch.autoMoveMinSafeWinPct, 55, 90, next.autoMoveMinSafeWinPct);
+      if (patch.autoMoveMinSafeCp !== undefined) next.autoMoveMinSafeCp = Math.round(this._clamp(patch.autoMoveMinSafeCp, 50, 400, next.autoMoveMinSafeCp));
       if (patch.personality !== undefined && ['AUTO', 'positional', 'tactical', 'aggressive', 'balanced'].includes(patch.personality)) {
         next.personality = patch.personality;
       }
@@ -3346,6 +3358,13 @@
       this._lastCompletedPlacement = null;
       this._inFlightFen = null;
       this._failCount = 0;
+      this._errorStats = { inaccuracy: 0, mistake: 0, blunder: 0 };
+      this._movesSinceError = 3;
+    }
+
+    resetGameErrorBudget() {
+      this._errorStats = { inaccuracy: 0, mistake: 0, blunder: 0 };
+      this._movesSinceError = 3;
     }
 
     isEnabled() { return this._enabled; }
@@ -3778,28 +3797,108 @@
      * when within maxWinDrop% (default <= 10%) below the blue arrow.
      * Always stays on rank #1 for forced moves, in check, or mate threats.
      */
-    selectCandidate(moves, status = null, context = null, rng = Math.random) {
+    selectCandidate(moves, status = null, context = null, rng = Math.random, clockSeconds = null) {
       if (!Array.isArray(moves) || !moves.length) return null;
       const best = moves[0];
-      const bestWin = typeof best.win === 'number' ? best.win : winProb(best.cp || 0);
-      const wrap = (mv, rank) => {
-        const w = typeof mv.win === 'number' ? mv.win : winProb(mv.cp || 0);
-        return { move: mv, rank, winDrop: Math.max(0, Number((bestWin - w).toFixed(1))), isAlt: rank > 0 };
+      const bestCp = Number(best.cp) || 0;
+      const bestWin = typeof best.win === 'number' ? best.win : winProb(bestCp);
+      const wrap = (mv, rank, errorType = 'best') => {
+        const cp = Number(mv.cp) || 0;
+        const w = typeof mv.win === 'number' ? mv.win : winProb(cp);
+        return {
+          move: mv,
+          rank,
+          winDrop: Math.max(0, Number((bestWin - w).toFixed(1))),
+          cpLoss: Math.max(0, Math.round(bestCp - cp)),
+          isAlt: rank > 0,
+          errorType
+        };
       };
 
-      if (moves.length === 1) return wrap(best, 0);
+      const rand = typeof rng === 'function' ? rng : Math.random;
+      this._movesSinceError = (this._movesSinceError || 0) + 1;
+
+      if (moves.length === 1) return wrap(best, 0, 'best');
 
       const cfg = this._settings.get();
+      if (context && (context.isForced || context.hasMateThreat)) return wrap(best, 0, 'best');
+      if (status && (status.inCheck || status.gameOver)) return wrap(best, 0, 'best');
+      if (bestCp >= 9000 || bestCp <= -350) return wrap(best, 0, 'best');
+
+      // Controlled imperfect play (inaccuracy / mistake / safe blunder) ONLY when safely ahead
+      // so the position stays winning and never throws the game.
+      const lowClock = clockSeconds !== null && Number.isFinite(clockSeconds) && clockSeconds <= 20;
+      if (cfg.autoMoveImperfect && !lowClock && this._movesSinceError >= 2) {
+        const minSafeWin = Number.isFinite(cfg.autoMoveMinSafeWinPct) ? cfg.autoMoveMinSafeWinPct : 68;
+        const minSafeCp = Number.isFinite(cfg.autoMoveMinSafeCp) ? cfg.autoMoveMinSafeCp : 120;
+        const stats = this._errorStats || { inaccuracy: 0, mistake: 0, blunder: 0 };
+
+        const tiers = [
+          {
+            type: 'blunder',
+            chance: Number.isFinite(cfg.autoMoveBlunderChance) ? cfg.autoMoveBlunderChance : 0.05,
+            minBestCp: 450,
+            minLoss: 180,
+            maxLoss: 350,
+            floorCp: Math.max(minSafeCp, 220),
+            floorWin: Math.max(minSafeWin, 74),
+            maxPerGame: 2
+          },
+          {
+            type: 'mistake',
+            chance: Number.isFinite(cfg.autoMoveMistakeChance) ? cfg.autoMoveMistakeChance : 0.10,
+            minBestCp: 260,
+            minLoss: 100,
+            maxLoss: 220,
+            floorCp: Math.max(minSafeCp, 150),
+            floorWin: Math.max(minSafeWin, 70),
+            maxPerGame: 4
+          },
+          {
+            type: 'inaccuracy',
+            chance: Number.isFinite(cfg.autoMoveInaccuracyChance) ? cfg.autoMoveInaccuracyChance : 0.18,
+            minBestCp: 120,
+            minLoss: 35,
+            maxLoss: 100,
+            floorCp: minSafeCp,
+            floorWin: minSafeWin,
+            maxPerGame: 8
+          }
+        ];
+
+        for (let t = 0; t < tiers.length; t++) {
+          const tier = tiers[t];
+          if (tier.chance <= 0 || bestCp < tier.minBestCp) continue;
+          if ((stats[tier.type] || 0) >= tier.maxPerGame) continue;
+          const pool = [];
+          for (let i = 1; i < moves.length; i++) {
+            const cand = moves[i];
+            if (!cand || !cand.move) continue;
+            const cCp = Number(cand.cp) || 0;
+            const cWin = typeof cand.win === 'number' ? cand.win : winProb(cCp);
+            const loss = bestCp - cCp;
+            // Must still stay clearly winning after the error
+            if (loss >= tier.minLoss && loss <= tier.maxLoss && cCp >= tier.floorCp && cWin >= tier.floorWin) {
+              pool.push({ mv: cand, rank: i });
+            }
+          }
+          if (pool.length && rand() < tier.chance) {
+            const picked = pool[Math.floor(rand() * pool.length) % pool.length];
+            stats[tier.type] = (stats[tier.type] || 0) + 1;
+            this._errorStats = stats;
+            this._movesSinceError = 0;
+            return wrap(picked.mv, picked.rank, tier.type);
+          }
+        }
+      }
+
+      // Standard variety fallback (rank #2/#3 within maxWinDrop%)
       const enabled = Boolean(cfg.autoMoveVariety);
       const altChance = Number.isFinite(cfg.autoMoveAltChance) ? cfg.autoMoveAltChance : 0.28;
       const maxDrop = Number.isFinite(cfg.autoMoveMaxWinDrop) ? cfg.autoMoveMaxWinDrop : 10;
 
-      if (!enabled || altChance <= 0 || maxDrop <= 0) return wrap(best, 0);
-      if (context && (context.isForced || context.hasMateThreat)) return wrap(best, 0);
-      if (status && (status.inCheck || status.gameOver)) return wrap(best, 0);
-      if ((Number(best.cp) || 0) >= 9000 || (Number(best.cp) || 0) <= -400) return wrap(best, 0);
+      if (!enabled || altChance <= 0 || maxDrop <= 0) return wrap(best, 0, 'best');
 
-      // Collect rank #2/#3 alternatives within <= maxDrop% win probability below blue arrow
       const alts = [];
       for (let i = 1; i < moves.length; i++) {
         const cand = moves[i];
@@ -3811,19 +3910,18 @@
           alts.push({ mv: cand, rank: i, drop, weight });
         }
       }
-      if (!alts.length) return wrap(best, 0);
+      if (!alts.length) return wrap(best, 0, 'best');
 
-      const r = typeof rng === 'function' ? rng() : Math.random();
-      if (r >= altChance) return wrap(best, 0);
+      if (rand() >= altChance) return wrap(best, 0, 'best');
 
       const totalW = alts.reduce((sum, a) => sum + a.weight, 0);
-      let pick = (typeof rng === 'function' ? rng() : Math.random()) * totalW;
+      let pick = rand() * totalW;
       for (let i = 0; i < alts.length; i++) {
         pick -= alts[i].weight;
-        if (pick <= 0) return wrap(alts[i].mv, alts[i].rank);
+        if (pick <= 0) return wrap(alts[i].mv, alts[i].rank, 'alt');
       }
       const last = alts[alts.length - 1];
-      return wrap(last.mv, last.rank);
+      return wrap(last.mv, last.rank, 'alt');
     }
 
     // ---------- Public execute ----------
@@ -4173,6 +4271,7 @@
         + '<button id="cv-human-btn" class="cv-btn" type="button" style="cursor:pointer;border:none;border-radius:999px;padding:4px 9px;font:700 9.5px system-ui;">Human: ON</button>'
         + '<button id="cv-automove-btn" class="cv-btn" type="button" style="cursor:pointer;border:none;border-radius:999px;padding:4px 9px;font:700 9.5px system-ui;">Auto: OFF</button>'
         + '<button id="cv-autoplay-btn" class="cv-btn" type="button" style="cursor:pointer;border:none;border-radius:999px;padding:4px 9px;font:700 9.5px system-ui;">Play: OFF</button>'
+        + '<button id="cv-imperfect-btn" class="cv-btn" type="button" title="Inaccuracy / mistake / blunder aman saat unggul" style="cursor:pointer;border:none;border-radius:999px;padding:4px 9px;font:700 9.5px system-ui;">Salah: ON</button>'
         + '</div>'
         + '</div></div>'
         + '</div>'
@@ -4222,6 +4321,12 @@
         this._settings.update({ autoPlay: next });
         this.updateAutoPlayButton();
         if (this._cb.onAutoPlayToggle) this._cb.onAutoPlayToggle(next);
+      });
+
+      add(this._popup.querySelector('#cv-imperfect-btn'), 'click', () => {
+        const next = !this._settings.get().autoMoveImperfect;
+        this._settings.update({ autoMoveImperfect: next });
+        this.updateImperfectButton();
       });
 
       add(this._popup.querySelector('#cv-opacity'), 'input', (e) => {
@@ -4542,6 +4647,16 @@
       btn.style.background = on ? 'rgba(74,222,128,.16)' : 'rgba(255,255,255,.08)';
       btn.style.color = on ? '#4ade80' : '#94a3b8';
       btn.style.border = on ? '1px solid rgba(74,222,128,.38)' : '1px solid rgba(255,255,255,.15)';
+    }
+
+    updateImperfectButton() {
+      const btn = this._popup.querySelector('#cv-imperfect-btn');
+      if (!btn) return;
+      const on = this._settings.get().autoMoveImperfect;
+      btn.textContent = on ? 'Salah: ON' : 'Salah: OFF';
+      btn.style.background = on ? 'rgba(251,191,36,.16)' : 'rgba(255,255,255,.08)';
+      btn.style.color = on ? '#fbbf24' : '#94a3b8';
+      btn.style.border = on ? '1px solid rgba(251,191,36,.38)' : '1px solid rgba(255,255,255,.15)';
     }
 
     drawArrows(animate) {
@@ -4896,6 +5011,7 @@
       this.updateHumanButton();
       this.updateAutoMoveButton();
       this.updateAutoPlayButton();
+      this.updateImperfectButton();
       this.updateEngineInfo();
       this.updateTopMovesList();
       if (this._cb.onRefreshStats) this._cb.onRefreshStats();
@@ -4990,6 +5106,7 @@
       humanCheck.reset();
       analysisManager.resetCache();
       autoMove.reset();
+      autoMove.resetGameErrorBudget();
       pendingAutoMove = null;
       cleanup.clearTimeout(autoPlayTimer);
       autoPlayTimer = 0;
@@ -5062,6 +5179,7 @@
         seenPlacement = null;
         stableCount = 0;
         boardDetector.resetClockTracking();
+        autoMove.resetGameErrorBudget();
         ui.setStatus('Auto Play: cari game baru…');
       } else {
         // Button might still be rendering — retry shortly
@@ -5339,9 +5457,14 @@
     ui.setStatus((sync.status && sync.status.inCheck ? 'Giliranmu (Skak!)' : 'Giliranmu') + clkStr);
 
     if (autoMove.isEnabled() && finalMoves && finalMoves[0] && finalMoves[0].move && boardDetector.isMyClockRunning(postMyClock, postOppClock)) {
-      const choice = autoMove.selectCandidate(finalMoves, sync.status, result.context);
+      const choice = autoMove.selectCandidate(finalMoves, sync.status, result.context, Math.random, postMyClock);
       const chosenMove = (choice && choice.move && choice.move.move) ? choice.move.move : finalMoves[0].move;
-      pendingAutoMove = { uci: chosenMove, fen: sync.fen, placement, rank: choice ? choice.rank : 0, winDrop: choice ? choice.winDrop : 0 };
+      const errType = choice && choice.errorType ? choice.errorType : 'best';
+      if (errType === 'inaccuracy' || errType === 'mistake' || errType === 'blunder') {
+        const tagMap = { inaccuracy: 'Inaccuracy', mistake: 'Mistake', blunder: 'Blunder aman' };
+        ui.setStatus(`Giliranmu • ${tagMap[errType]}${clkStr}`);
+      }
+      pendingAutoMove = { uci: chosenMove, fen: sync.fen, placement, rank: choice ? choice.rank : 0, winDrop: choice ? choice.winDrop : 0, errorType: errType };
       if (!ui.isPopupOpen() && !ui.isDragging()) {
         autoMove.execute(pendingAutoMove.uci, pendingAutoMove.fen, postMyClock).then(ok => {
           if (ok && pendingAutoMove && pendingAutoMove.placement === placement) {
@@ -5429,6 +5552,7 @@
   ui.updateHumanButton();
   ui.updateAutoMoveButton();
   ui.updateAutoPlayButton();
+  ui.updateImperfectButton();
   if (settings.get().autoMove) autoMove.setEnabled(true);
   ui.updatePersona(analysisManager.getPersona());
   ui.updateHumanCheck(humanCheck.getSummary());
@@ -5451,6 +5575,18 @@
       if (altChance !== undefined) patch.autoMoveAltChance = Number(altChance);
       if (maxWinDrop !== undefined) patch.autoMoveMaxWinDrop = Number(maxWinDrop);
       return settings.update(patch);
+    },
+    setImperfectPlay: ({ enabled, inaccuracyChance, mistakeChance, blunderChance, minSafeWinPct, minSafeCp } = {}) => {
+      const patch = {};
+      if (enabled !== undefined) patch.autoMoveImperfect = Boolean(enabled);
+      if (inaccuracyChance !== undefined) patch.autoMoveInaccuracyChance = Number(inaccuracyChance);
+      if (mistakeChance !== undefined) patch.autoMoveMistakeChance = Number(mistakeChance);
+      if (blunderChance !== undefined) patch.autoMoveBlunderChance = Number(blunderChance);
+      if (minSafeWinPct !== undefined) patch.autoMoveMinSafeWinPct = Number(minSafeWinPct);
+      if (minSafeCp !== undefined) patch.autoMoveMinSafeCp = Number(minSafeCp);
+      const res = settings.update(patch);
+      ui.updateImperfectButton();
+      return res;
     },
     getState: () => ({
       paused,
