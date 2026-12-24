@@ -85,16 +85,17 @@
     autoMove: false,
     autoPlay: false,
     autoMoveVariety: true,
-    autoMoveAltChance: 0.16,
-    autoMoveMaxWinDrop: 4.5,
+    autoMoveAltChance: 0.22,
+    autoMoveMaxWinDrop: 7.5,
     autoMoveImperfect: true,
-    autoMoveInaccuracyChance: 0.08,
-    autoMoveMistakeChance: 0.025,
-    autoMoveBlunderChance: 0.008,
-    autoMoveMinSafeWinPct: 72,
-    autoMoveMinSafeCp: 130,
-    autoMoveTargetAccMin: 82,
-    autoMoveTargetAccMax: 91,
+    autoMoveScaleByElo: true,
+    autoMoveInaccuracyChance: 0.16,
+    autoMoveMistakeChance: 0.07,
+    autoMoveBlunderChance: 0.025,
+    autoMoveMinSafeWinPct: 58,
+    autoMoveMinSafeCp: 80,
+    autoMoveTargetAccMin: 73,
+    autoMoveTargetAccMax: 83,
     autoMoveGambit: true,
     personality: 'tactical'
   });
@@ -411,6 +412,7 @@
       if (patch.autoMoveTargetAccMin !== undefined) next.autoMoveTargetAccMin = Math.round(this._clamp(patch.autoMoveTargetAccMin, 45, 92, next.autoMoveTargetAccMin));
       if (patch.autoMoveTargetAccMax !== undefined) next.autoMoveTargetAccMax = Math.round(this._clamp(patch.autoMoveTargetAccMax, 55, 98, next.autoMoveTargetAccMax));
       if (patch.autoMoveGambit !== undefined) next.autoMoveGambit = Boolean(patch.autoMoveGambit);
+      if (patch.autoMoveScaleByElo !== undefined) next.autoMoveScaleByElo = Boolean(patch.autoMoveScaleByElo);
       if (patch.personality !== undefined && ['AUTO', 'positional', 'tactical', 'aggressive', 'balanced'].includes(patch.personality)) {
         next.personality = patch.personality;
       }
@@ -3469,14 +3471,8 @@
 
         this._rememberDecision(fen, verifiedOrdered[0].move, verifiedOrdered, sourceDepth, verifiedOrdered[0].cp || 0, sourceName);
 
-        const criticalClock = clockSeconds !== null && clockSeconds <= 10 && this._timeManager.getIncrement() < 2;
-        if (cfg.humanTiming && !criticalClock) {
-          const targetMs = this._timeManager.computeThinkDelay(postCtx, map, this._persona, this._recentTimes, clockSeconds);
-          const waitMs = Math.max(0, targetMs - (Date.now() - t0));
-          if (waitMs > 0) await sleepAbortable(waitMs, controller.signal);
-          this._recentTimes.push(targetMs);
-          if (this._recentTimes.length > 6) this._recentTimes.shift();
-        }
+        // Pacing is now handled in a single place (AutoMoveController._computePreMoveDelay)
+        // so engine latency + analysis wait never stack into a flat 2-3s cadence.
 
         if (myToken !== this._token || this._cleanup.stopped) return { ok: false, stale: true, moves: [] };
         return {
@@ -3517,6 +3513,9 @@
       this._getLiveAccuracy = typeof callbacks.getLiveAccuracy === 'function' ? callbacks.getLiveAccuracy : null;
       this._getOpponentLastMoveMs = typeof callbacks.getOpponentLastMoveMs === 'function' ? callbacks.getOpponentLastMoveMs : null;
       this._gameAccDrift = (Math.random() - 0.5) * 6; // ±3% natural per-game variance
+      this._gameMood = ['calm', 'sharp', 'flow', 'balanced'][Math.floor(Math.random() * 4)];
+      this._postErrorPausePending = false;
+      this._lastPlayStyle = 'drag';
       this._enabled = false;
       this._busy = false;
       this._busyToken = 0;
@@ -3535,7 +3534,10 @@
     resetGameErrorBudget() {
       this._errorStats = { inaccuracy: 0, mistake: 0, blunder: 0 };
       this._movesSinceError = 3;
+      this._deepThinksThisGame = 0;
       this._gameAccDrift = (Math.random() - 0.5) * 6; // ±3% natural per-game variance
+      this._gameMood = ['calm', 'sharp', 'flow', 'balanced'][Math.floor(Math.random() * 4)];
+      this._postErrorPausePending = false;
     }
 
     isEnabled() { return this._enabled; }
@@ -3775,55 +3777,130 @@
       return landed === expectedPiece;
     }
 
-    // ---------- Pre-move delay: faster clock tiers + subtle opponent mirroring ----------
+    // ---------- Log-normal helper for realistic heavy-tailed human pacing ----------
+    _logNormal(medianMs, sigma) {
+      let u1 = 0, u2 = 0;
+      while (u1 === 0) u1 = Math.random();
+      while (u2 === 0) u2 = Math.random();
+      const z = Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
+      return medianMs * Math.exp(sigma * z);
+    }
+
+    // ---------- Heavy-tailed, phase- & complexity-aware human pacing ----------
     _computePreMoveDelay(clockSeconds, context = null, errorType = 'best') {
       if (!this._settings.get().humanTiming) return 0;
       const hasClock = clockSeconds !== null && Number.isFinite(clockSeconds);
-      const clk = hasClock ? clockSeconds : 120;
+      const clk = hasClock ? clockSeconds : 180;
+      const ctx = context || {};
+      const level = ctx.level || 'moderate';
+      const phase = ctx.phase || 'middlegame';
+      const isForced = Boolean(ctx.isForced);
+      const isRecapture = Boolean(ctx.hasRecapture);
+      const isBookTrap = errorType === 'trap';
+      const isCritical = level === 'critical' || Boolean(ctx.inCheck) || Boolean(ctx.hasMateThreat) || Boolean(ctx.isSharpEval);
+      const isComplex = level === 'complex';
+      const isSimple = level === 'simple';
 
-      // Clock tiers per user spec:
-      // <= 15s: reflex | <= 35s (30 detik): super cepat batas manusia
-      // <= 70s (1 menit): cepat | <= 120s: sedang | > 120s (2 menit+): santai
-      if (clk <= 15) return Math.round(this._rand(0, 35));
-
-      const u = Math.pow(Math.random(), 1.35);
-      let minMs = 85, maxMs = 290;
-      if (clk <= 35) { minMs = 25; maxMs = 110; }        // 30s: super cepat batas manusia
-      else if (clk <= 70) { minMs = 85; maxMs = 290; }   // 1m: cepat
-      else if (clk <= 120) { minMs = 160; maxMs = 520; } // 1-2m: sedang
-      else { minMs = 340; maxMs = 1350; }                // >2m: santai
-
-      let delay = minMs + u * (maxMs - minMs);
-
-      // Subtle mirroring of opponent's last move pace (22%-32% blend, never 100%)
-      const oppMs = this._getOpponentLastMoveMs ? this._getOpponentLastMoveMs() : null;
-      if (oppMs !== null && Number.isFinite(oppMs) && oppMs > 120 && clk > 35) {
-        const clampedOpp = Math.min(maxMs * 1.45, Math.max(minMs * 0.8, oppMs));
-        const mirrorWeight = this._rand(0.22, 0.32);
-        delay = delay * (1 - mirrorWeight) + clampedOpp * mirrorWeight;
+      // 1) Emergency / time-trouble: fast AND irregular (never robotic flat)
+      if (clk <= 10) {
+        return Math.round(this._rand(0, Math.random() < 0.18 ? 190 : 70));
+      }
+      if (clk <= 25) {
+        const med = isCritical ? 240 : (isForced || isRecapture ? 75 : 140);
+        return Math.round(Math.max(10, Math.min(650, this._logNormal(med, 0.65))));
+      }
+      if (clk <= 45) {
+        // Bullet / late blitz scramble: fast, jagged rhythm
+        if (isForced || isRecapture) return Math.round(Math.max(25, Math.min(340, this._logNormal(110, 0.55))));
+        if (isCritical && Math.random() < 0.22) return Math.round(this._rand(650, Math.min(2200, clk * 55)));
+        const med = isComplex ? 380 : (isSimple ? 170 : 260);
+        return Math.round(Math.max(40, Math.min(1200, this._logNormal(med, 0.72))));
       }
 
-      // Adjust by position feel
-      const level = context && context.level ? context.level : 'moderate';
-      if (context && context.isForced) delay *= 0.25;
-      else if (context && context.hasRecapture && level !== 'critical') delay *= 0.45;
-      else if (level === 'simple') delay *= 0.72;
-      else if (level === 'complex') delay *= 1.18;
-      else if (level === 'critical') delay *= 1.28;
+      // 2) Normal clock: sharply differentiated human regimes
+      // A) Book / gambit / trap opening moves: very snappy (< 1s mostly)
+      if (isBookTrap) {
+        return Math.round(Math.max(120, Math.min(1400, this._logNormal(clk > 90 ? 420 : 240, 0.58))));
+      }
+
+      // B) Forced single legal move: premove-like (< 0.8s almost always)
+      if (isForced) {
+        return Math.round(Math.max(70, Math.min(1100, this._logNormal(clk > 90 ? 290 : 160, 0.55))));
+      }
+
+      // C) Obvious recapture: quick (< 1s mostly, occasional brief check)
+      if (isRecapture && !isCritical) {
+        return Math.round(Math.max(110, Math.min(1800, this._logNormal(clk > 90 ? 460 : 260, 0.62))));
+      }
+
+      // D) Standard opening moves: mostly sub-1s with occasional short pause
+      if (phase === 'opening' && !isCritical && !isComplex) {
+        const med = clk > 120 ? 580 : (clk > 70 ? 420 : 290);
+        return Math.round(Math.max(140, Math.min(3800, this._logNormal(med, 0.75))));
+      }
+
+      // E) Critical & complex middlegame positions: true long-tail deep thinks (10–28s in Blitz when clock allows!)
+      const deepUsed = this._deepThinksThisGame || 0;
+      const canDeepThink = clk > 58 && deepUsed < 6;
+      if (canDeepThink && (isCritical || isComplex)) {
+        const r = Math.random();
+        if (isCritical && r < 0.16) {
+          this._deepThinksThisGame = deepUsed + 1;
+          const capMs = Math.min(28000, clk * 210); // max ~21% of remaining clock
+          const lo = Math.min(capMs * 0.5, 9500);
+          return Math.round(this._rand(lo, Math.max(lo + 400, capMs)));
+        }
+        if ((isCritical && r < 0.44) || (isComplex && r < 0.24)) {
+          this._deepThinksThisGame = deepUsed + 1;
+          const capMs = Math.min(14500, clk * 130);
+          const lo = Math.min(capMs * 0.45, 3800);
+          return Math.round(this._rand(lo, Math.max(lo + 300, capMs)));
+        }
+      }
+
+      // F) General log-normal thinking curve (wide natural spread: 0.35s to several seconds)
+      let baseMedian = 1150;
+      let sigma = 0.78;
+      if (clk <= 70) { baseMedian = 480; sigma = 0.72; }
+      else if (clk <= 120) { baseMedian = 820; sigma = 0.78; }
+      else { baseMedian = 1350; sigma = 0.85; }
+
+      if (isSimple || phase === 'endgame') { baseMedian *= 0.55; sigma = 0.68; }
+      else if (isComplex) { baseMedian *= 1.45; sigma = 0.88; }
+      else if (isCritical) { baseMedian *= 1.75; sigma = 0.90; }
+
+      let delay = this._logNormal(baseMedian, sigma);
+
+      // Subtle mirroring of opponent's last move pace on ordinary moves (18%–28%, never 100%)
+      if (!isCritical && !isComplex) {
+        const oppMs = this._getOpponentLastMoveMs ? this._getOpponentLastMoveMs() : null;
+        if (oppMs !== null && Number.isFinite(oppMs) && oppMs > 180) {
+          const clampedOpp = Math.min(baseMedian * 2.2, Math.max(220, oppMs));
+          const w = this._rand(0.18, 0.28);
+          delay = delay * (1 - w) + clampedOpp * w;
+        }
+      }
+
+      // Per-game mood rhythm (keeps every game from feeling cloned)
+      const moodMult = this._gameMood === 'flow' ? 0.86
+        : (this._gameMood === 'calm' ? 1.14
+        : (this._gameMood === 'sharp' ? 0.94 : 1.0));
+      delay *= moodMult;
+
+      // After making a slip, a real player pauses slightly longer on the next move ("wait, did I mess up?")
+      if (this._postErrorPausePending && clk > 30 && !isForced) {
+        this._postErrorPausePending = false;
+        delay += this._rand(380, Math.min(2600, clk * 45));
+      }
 
       // Slight extra hesitation on intentional imperfect moves
-      if (errorType === 'inaccuracy') delay *= this._rand(1.04, 1.22);
-      else if (errorType === 'mistake' || errorType === 'blunder') delay *= this._rand(1.10, 1.35);
+      if (errorType === 'inaccuracy') delay *= this._rand(1.05, 1.32);
+      else if (errorType === 'mistake' || errorType === 'blunder') delay *= this._rand(1.15, 1.55);
 
-      // Occasional brief hesitation only when clock > 2 min (santai) or > 70s
-      if (clk > 120 && !(context && context.isForced) && Math.random() < 0.14) {
-        delay += this._rand(180, 680);
-      } else if (clk > 70 && !(context && context.isForced) && Math.random() < 0.08) {
-        delay += this._rand(90, 260);
-      }
-
-      const hardCap = clk <= 35 ? 120 : (clk <= 70 ? 360 : (clk <= 120 ? 720 : 2100));
-      return Math.round(Math.max(0, Math.min(hardCap, delay)));
+      const hardCap = hasClock
+        ? Math.max(800, Math.min(26000, clk * 180))
+        : 18000;
+      return Math.round(Math.max(120, Math.min(hardCap, delay)));
     }
 
     async _turboClickMove(fromSq, toSq) {
@@ -3875,6 +3952,39 @@
       // Hover / touch approach
       await this._sleep(fast ? this._rand(10, 22) : this._rand(25, 95));
       if (this._isStale(token, expectedPlacement)) return false;
+
+      // Occasional safe hover-only glance on another friendly piece (~14% when clock > 65s)
+      // (NO pointerdown/mousedown, so zero risk of accidentally moving the wrong piece)
+      if (humanOn && !fast && clockSeconds !== null && clockSeconds > 65 && Math.random() < 0.14) {
+        try {
+          const rd = this._board.readPieces();
+          const myColor = this._board.isFlipped() ? 'b' : 'w';
+          const fromIdx = this._sqToIndex(fromSq);
+          const others = [];
+          if (rd && rd.map) {
+            for (const k of Object.keys(rd.map)) {
+              const idx = Number(k);
+              if (idx === fromIdx) continue;
+              const pc = rd.map[idx];
+              if (pc && ((pc === pc.toUpperCase() ? 'w' : 'b') === myColor)) {
+                others.push(idx);
+              }
+            }
+          }
+          if (others.length) {
+            const pickIdx = others[Math.floor(Math.random() * others.length)];
+            const decoySq = String.fromCharCode(97 + (pickIdx % 8)) + String(Math.floor(pickIdx / 8) + 1);
+            const dCoords = this._getSquareCoords(decoySq);
+            if (dCoords) {
+              const dPt = this._jitterPoint(dCoords, 0.18);
+              this._dispatch(pageDoc, 'pointermove', { clientX: dPt.x, clientY: dPt.y, buttons: 0 });
+              this._dispatch(pageDoc, 'mousemove',   { clientX: dPt.x, clientY: dPt.y, buttons: 0 });
+              await this._sleep(this._rand(140, 340));
+              if (this._isStale(token, expectedPlacement)) return false;
+            }
+          }
+        } catch (_) {}
+      }
       this._dispatch(pieceEl, 'pointerover',  { clientX: fx, clientY: fy, buttons: 0 });
       this._dispatch(pieceEl, 'pointerenter', { clientX: fx, clientY: fy, buttons: 0 });
       this._dispatch(pieceEl, 'mouseover',    { clientX: fx, clientY: fy, buttons: 0 });
@@ -3930,6 +4040,16 @@
       }
 
       if (this._isStale(token, expectedPlacement)) return false;
+      if (humanOn && !fast && Math.random() < 0.28) {
+        const ox = tx + this._rand(-3.2, 3.2);
+        const oy = ty + this._rand(-3.2, 3.2);
+        this._dispatch(pageDoc, 'pointermove', { clientX: ox, clientY: oy, buttons: 1, which: 1 });
+        this._dispatch(pageDoc, 'mousemove',   { clientX: ox, clientY: oy, buttons: 1, which: 1 });
+        await this._sleep(this._rand(18, 42));
+        if (this._isStale(token, expectedPlacement)) return false;
+        this._dispatch(pageDoc, 'pointermove', { clientX: tx, clientY: ty, buttons: 1, which: 1 });
+        this._dispatch(pageDoc, 'mousemove',   { clientX: tx, clientY: ty, buttons: 1, which: 1 });
+      }
       await this._sleep(fast ? this._rand(12, 26) : this._rand(22, 65));
 
       if (this._isStale(token, expectedPlacement)) return false;
@@ -4089,6 +4209,56 @@
      * when within maxWinDrop% (default <= 10%) below the blue arrow.
      * Always stays on rank #1 for forced moves, in check, or mate threats.
      */
+    _getEloErrorProfile(elo) {
+      const e = Number.isFinite(Number(elo)) ? Number(elo) : 1300;
+      if (e <= 800) {
+        return {
+          tier: 'pemula', accMin: 58, accMax: 70, altChance: 0.34, maxWinDrop: 14,
+          inacc: { chance: 0.28, minBestCp: 40,  minLoss: 35, maxLoss: 110, floorCp: -100, floorWin: 42, maxPerGame: 14 },
+          mist:  { chance: 0.16, minBestCp: 100, minLoss: 95, maxLoss: 240, floorCp: -80,  floorWin: 45, maxPerGame: 7 },
+          blnd:  { chance: 0.08, minBestCp: 220, minLoss: 185, maxLoss: 420, floorCp: -50, floorWin: 47, maxPerGame: 4 }
+        };
+      }
+      if (e <= 1150) {
+        return {
+          tier: 'casual', accMin: 66, accMax: 77, altChance: 0.28, maxWinDrop: 10,
+          inacc: { chance: 0.22, minBestCp: 60,  minLoss: 30, maxLoss: 95,  floorCp: -40, floorWin: 48, maxPerGame: 11 },
+          mist:  { chance: 0.11, minBestCp: 150, minLoss: 85, maxLoss: 210, floorCp: -10, floorWin: 50, maxPerGame: 5 },
+          blnd:  { chance: 0.045, minBestCp: 280, minLoss: 165, maxLoss: 350, floorCp: 20, floorWin: 53, maxPerGame: 3 }
+        };
+      }
+      if (e <= 1500) {
+        return {
+          tier: 'club', accMin: 73, accMax: 83, altChance: 0.22, maxWinDrop: 7.5,
+          inacc: { chance: 0.16, minBestCp: 85,  minLoss: 28, maxLoss: 80,  floorCp: 20,  floorWin: 54, maxPerGame: 9 },
+          mist:  { chance: 0.07, minBestCp: 200, minLoss: 75, maxLoss: 180, floorCp: 55,  floorWin: 58, maxPerGame: 4 },
+          blnd:  { chance: 0.025, minBestCp: 320, minLoss: 145, maxLoss: 290, floorCp: 80, floorWin: 61, maxPerGame: 2 }
+        };
+      }
+      if (e <= 1850) {
+        return {
+          tier: 'strong', accMin: 79, accMax: 87, altChance: 0.18, maxWinDrop: 5.5,
+          inacc: { chance: 0.12, minBestCp: 110, minLoss: 25, maxLoss: 70,  floorCp: 70,  floorWin: 61, maxPerGame: 7 },
+          mist:  { chance: 0.045, minBestCp: 260, minLoss: 70, maxLoss: 155, floorCp: 120, floorWin: 66, maxPerGame: 3 },
+          blnd:  { chance: 0.015, minBestCp: 420, minLoss: 135, maxLoss: 240, floorCp: 160, floorWin: 70, maxPerGame: 1 }
+        };
+      }
+      if (e <= 2250) {
+        return {
+          tier: 'expert', accMin: 84, accMax: 91, altChance: 0.14, maxWinDrop: 4.0,
+          inacc: { chance: 0.08, minBestCp: 150, minLoss: 20, maxLoss: 55,  floorCp: 110, floorWin: 66, maxPerGame: 5 },
+          mist:  { chance: 0.025, minBestCp: 350, minLoss: 65, maxLoss: 130, floorCp: 200, floorWin: 73, maxPerGame: 2 },
+          blnd:  { chance: 0.008, minBestCp: 520, minLoss: 120, maxLoss: 210, floorCp: 260, floorWin: 78, maxPerGame: 1 }
+        };
+      }
+      return {
+        tier: 'master', accMin: 88, accMax: 95, altChance: 0.10, maxWinDrop: 3.0,
+        inacc: { chance: 0.05, minBestCp: 180, minLoss: 18, maxLoss: 45,  floorCp: 160, floorWin: 72, maxPerGame: 3 },
+        mist:  { chance: 0.012, minBestCp: 420, minLoss: 55, maxLoss: 105, floorCp: 290, floorWin: 80, maxPerGame: 1 },
+        blnd:  { chance: 0.003, minBestCp: 650, minLoss: 100, maxLoss: 170, floorCp: 380, floorWin: 85, maxPerGame: 1 }
+      };
+    }
+
     selectCandidate(moves, status = null, context = null, rng = Math.random, clockSeconds = null) {
       if (!Array.isArray(moves) || !moves.length) return null;
       const best = moves[0];
@@ -4117,9 +4287,15 @@
       if (status && (status.inCheck || status.gameOver)) return wrap(best, 0, 'best');
       if (bestCp >= 9000 || bestCp <= -350) return wrap(best, 0, 'best');
 
-      // Dynamic target-accuracy steering (default ~70–80%, with slight per-game human drift)
-      const accMin = (Number.isFinite(cfg.autoMoveTargetAccMin) ? cfg.autoMoveTargetAccMin : 82) + (this._gameAccDrift || 0);
-      const accMax = Math.max(accMin + 4, (Number.isFinite(cfg.autoMoveTargetAccMax) ? cfg.autoMoveTargetAccMax : 91) + (this._gameAccDrift || 0));
+      // Elo-scaled natural error profile (adapts automatically to detected or manual Elo)
+      const scaleByElo = cfg.autoMoveScaleByElo !== false;
+      const ep = scaleByElo ? this._getEloErrorProfile(cfg.elo) : null;
+
+      const baseAccMin = ep ? ep.accMin : (Number.isFinite(cfg.autoMoveTargetAccMin) ? cfg.autoMoveTargetAccMin : 73);
+      const baseAccMax = ep ? ep.accMax : (Number.isFinite(cfg.autoMoveTargetAccMax) ? cfg.autoMoveTargetAccMax : 83);
+      const accMin = baseAccMin + (this._gameAccDrift || 0);
+      const accMax = Math.max(accMin + 4, baseAccMax + (this._gameAccDrift || 0));
+
       const liveAcc = this._getLiveAccuracy ? this._getLiveAccuracy() : null;
       const hasAcc = liveAcc && liveAcc.score !== null && Number.isFinite(liveAcc.score);
       // Multiplier scales error frequency up when running accuracy > accMax, down when < accMin
@@ -4127,60 +4303,59 @@
       let altScale = 1.0;
       if (hasAcc) {
         if (liveAcc.score > accMax + 6) {
-          errScale = 2.0;
-          altScale = 1.65;
+          errScale = 2.15;
+          altScale = 1.7;
         } else if (liveAcc.score > accMax) {
-          errScale = 1.45;
+          errScale = 1.5;
           altScale = 1.35;
         } else if (liveAcc.score < accMin - 5) {
-          // Dropped below target accuracy: play solidly until we climb back into range
+          // Dropped below Elo target: play solidly until accuracy recovers
           errScale = 0.0;
-          altScale = 0.25;
+          altScale = 0.3;
         } else if (liveAcc.score < accMin) {
-          errScale = 0.25;
-          altScale = 0.55;
+          errScale = 0.35;
+          altScale = 0.6;
         }
       }
 
-      // Controlled imperfect play (inaccuracy / mistake / safe blunder) ONLY when safely ahead
-      // so the position stays winning and never throws the game.
-      const lowClock = clockSeconds !== null && Number.isFinite(clockSeconds) && clockSeconds <= 18;
-      const minCooldown = errScale >= 1.8 ? 1 : 2;
-      if (cfg.autoMoveImperfect && !lowClock && errScale > 0 && this._movesSinceError >= minCooldown) {
-        const minSafeWin = Number.isFinite(cfg.autoMoveMinSafeWinPct) ? cfg.autoMoveMinSafeWinPct : 68;
-        const minSafeCp = Number.isFinite(cfg.autoMoveMinSafeCp) ? cfg.autoMoveMinSafeCp : 120;
-        const stats = this._errorStats || { inaccuracy: 0, mistake: 0, blunder: 0 };
+      // Human context modifiers:
+      // - Slip more in complex positions & moderate time trouble (humans miss things under pressure)
+      // - Slip much less on obvious recaptures (humans rarely blunder a free recapture)
+      const isComplexCtx = Boolean(context && (context.level === 'complex' || context.level === 'critical'));
+      const isRecapCtx = Boolean(context && context.hasRecapture && !isComplexCtx);
+      const inTimePressure = clockSeconds !== null && Number.isFinite(clockSeconds) && clockSeconds > 8 && clockSeconds <= 45;
+      const veryLowClock = clockSeconds !== null && Number.isFinite(clockSeconds) && clockSeconds <= 8;
 
-        const tiers = [
+      let ctxMult = 1.0;
+      if (isComplexCtx) ctxMult *= 1.28;
+      if (inTimePressure) ctxMult *= 1.25;
+      if (isRecapCtx) ctxMult *= 0.35;
+
+      const minCooldown = (errScale >= 1.8 || inTimePressure) ? 1 : 2;
+      if (cfg.autoMoveImperfect && !veryLowClock && errScale > 0 && this._movesSinceError >= minCooldown) {
+        const stats = this._errorStats || { inaccuracy: 0, mistake: 0, blunder: 0 };
+        const minSafeWin = Number.isFinite(cfg.autoMoveMinSafeWinPct) ? cfg.autoMoveMinSafeWinPct : 58;
+        const minSafeCp = Number.isFinite(cfg.autoMoveMinSafeCp) ? cfg.autoMoveMinSafeCp : 80;
+
+        const tiers = ep ? [
+          { type: 'blunder',    ...ep.blnd,  chance: Math.min(0.18, ep.blnd.chance  * errScale * ctxMult) },
+          { type: 'mistake',    ...ep.mist,  chance: Math.min(0.32, ep.mist.chance  * errScale * ctxMult) },
+          { type: 'inaccuracy', ...ep.inacc, chance: Math.min(0.55, ep.inacc.chance * errScale * ctxMult) }
+        ] : [
           {
             type: 'blunder',
-            chance: Math.min(0.06, (Number.isFinite(cfg.autoMoveBlunderChance) ? cfg.autoMoveBlunderChance : 0.008) * errScale),
-            minBestCp: 650,
-            minLoss: 140,
-            maxLoss: 220,
-            floorCp: Math.max(minSafeCp, 420),
-            floorWin: Math.max(minSafeWin, 85),
-            maxPerGame: 1
+            chance: Math.min(0.18, (Number.isFinite(cfg.autoMoveBlunderChance) ? cfg.autoMoveBlunderChance : 0.025) * errScale * ctxMult),
+            minBestCp: 320, minLoss: 145, maxLoss: 290, floorCp: minSafeCp, floorWin: Math.max(minSafeWin, 61), maxPerGame: 2
           },
           {
             type: 'mistake',
-            chance: Math.min(0.12, (Number.isFinite(cfg.autoMoveMistakeChance) ? cfg.autoMoveMistakeChance : 0.025) * errScale),
-            minBestCp: 380,
-            minLoss: 75,
-            maxLoss: 140,
-            floorCp: Math.max(minSafeCp, 260),
-            floorWin: Math.max(minSafeWin, 78),
-            maxPerGame: 2
+            chance: Math.min(0.32, (Number.isFinite(cfg.autoMoveMistakeChance) ? cfg.autoMoveMistakeChance : 0.07) * errScale * ctxMult),
+            minBestCp: 200, minLoss: 75, maxLoss: 180, floorCp: Math.max(minSafeCp - 25, 40), floorWin: Math.max(minSafeWin, 58), maxPerGame: 4
           },
           {
             type: 'inaccuracy',
-            chance: Math.min(0.28, (Number.isFinite(cfg.autoMoveInaccuracyChance) ? cfg.autoMoveInaccuracyChance : 0.08) * errScale),
-            minBestCp: 160,
-            minLoss: 25,
-            maxLoss: 65,
-            floorCp: Math.max(minSafeCp, 130),
-            floorWin: Math.max(minSafeWin, 72),
-            maxPerGame: 5
+            chance: Math.min(0.55, (Number.isFinite(cfg.autoMoveInaccuracyChance) ? cfg.autoMoveInaccuracyChance : 0.16) * errScale * ctxMult),
+            minBestCp: 85, minLoss: 28, maxLoss: 80, floorCp: Math.max(minSafeCp - 60, 15), floorWin: Math.min(minSafeWin, 54), maxPerGame: 9
           }
         ];
 
@@ -4193,9 +4368,10 @@
             const cand = moves[i];
             if (!cand || !cand.move) continue;
             const cCp = Number(cand.cp) || 0;
+            // Never pick an immediate mate blunder intentionally
+            if (cCp <= -8000) continue;
             const cWin = typeof cand.win === 'number' ? cand.win : winProb(cCp);
             const loss = bestCp - cCp;
-            // Must still stay clearly winning after the error
             if (loss >= tier.minLoss && loss <= tier.maxLoss && cCp >= tier.floorCp && cWin >= tier.floorWin) {
               pool.push({ mv: cand, rank: i });
             }
@@ -4205,16 +4381,17 @@
             stats[tier.type] = (stats[tier.type] || 0) + 1;
             this._errorStats = stats;
             this._movesSinceError = 0;
+            this._postErrorPausePending = true;
             return wrap(picked.mv, picked.rank, tier.type);
           }
         }
       }
 
-      // Standard variety fallback (rank #2/#3 within maxWinDrop%)
+      // Standard variety fallback (rank #2/#3 within Elo-scaled maxWinDrop%)
       const enabled = Boolean(cfg.autoMoveVariety);
-      const baseAltChance = Number.isFinite(cfg.autoMoveAltChance) ? cfg.autoMoveAltChance : 0.28;
-      const altChance = Math.min(0.68, baseAltChance * altScale);
-      const maxDrop = Number.isFinite(cfg.autoMoveMaxWinDrop) ? cfg.autoMoveMaxWinDrop : 10;
+      const baseAltChance = ep ? ep.altChance : (Number.isFinite(cfg.autoMoveAltChance) ? cfg.autoMoveAltChance : 0.22);
+      const altChance = Math.min(0.68, baseAltChance * altScale * (inTimePressure ? 1.15 : 1.0));
+      const maxDrop = ep ? ep.maxWinDrop : (Number.isFinite(cfg.autoMoveMaxWinDrop) ? cfg.autoMoveMaxWinDrop : 7.5);
 
       if (!enabled || altChance <= 0 || maxDrop <= 0) return wrap(best, 0, 'best');
 
@@ -4351,8 +4528,10 @@
           if (this._isStale(token, expectedPlacement)) return false;
         }
 
-        // Strategy 1: mix natural tap-tap (~25%) and curved drag (~75%) when Human: ON
-        const preferTap = !turbo && clockSeconds !== null && clockSeconds > 25 && Math.random() < 0.25;
+        // Strategy 1: human sticky preference (tends to repeat drag or tap for a few moves in a row)
+        const staySame = this._lastPlayStyle === 'tap' ? 0.65 : 0.20;
+        const preferTap = !turbo && clockSeconds !== null && clockSeconds > 25 && Math.random() < staySame;
+        this._lastPlayStyle = preferTap ? 'tap' : 'drag';
         if (preferTap) {
           await this._clickMove(from, to, token, expectedPlacement, clockSeconds);
         } else {
@@ -5807,7 +5986,9 @@
     // Fast-path: check curated Gambit & Trap opening book (Alien Gambit, Stafford, Fried Liver, etc.)
     if (settings.get().autoMoveGambit) {
       const gambitHit = findGambitBookMove(fenManager.getMoveHistory(), chessCore, sync.fen);
-      if (gambitHit) {
+      // Always play payoff trap moves ("!"), vary setup moves ~85% so openings aren't 100% cloned
+      const isPayoffTrap = Boolean(gambitHit && gambitHit.name && gambitHit.name.includes('!'));
+      if (gambitHit && (isPayoffTrap || Math.random() < 0.85)) {
         lastAnalyzedPlacement = placement;
         const bookMoves = [{ move: gambitHit.move, cp: 80, win: winProb(80), pct: Math.round(winProb(80)), cpLabel: 'TRAP' }];
         ui.setMoves(bookMoves, true);
@@ -6024,10 +6205,11 @@
       ui.updateGambitButton();
       return res;
     },
-    setAccuracyTarget: ({ min, max } = {}) => {
+    setAccuracyTarget: ({ min, max, scaleByElo } = {}) => {
       const patch = {};
       if (min !== undefined) patch.autoMoveTargetAccMin = Number(min);
       if (max !== undefined) patch.autoMoveTargetAccMax = Number(max);
+      if (scaleByElo !== undefined) patch.autoMoveScaleByElo = Boolean(scaleByElo);
       return settings.update(patch);
     },
     setImperfectPlay: ({ enabled, inaccuracyChance, mistakeChance, blunderChance, minSafeWinPct, minSafeCp } = {}) => {
