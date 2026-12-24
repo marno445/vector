@@ -1635,6 +1635,99 @@
   }
 
   // =========================================================================
+  // 7b. OpponentCheckAnalyzer — Local observational opponent timing & pace
+  //     NOTE: Heuristic estimate only (NOT definitive bot detection).
+  // =========================================================================
+  class OpponentCheckAnalyzer {
+    constructor() {
+      this._times = []; // ms per opponent move
+      this._lastMoveMs = null;
+    }
+
+    reset() {
+      this._times = [];
+      this._lastMoveMs = null;
+    }
+
+    recordOpponentMove(timeMs) {
+      if (!Number.isFinite(timeMs) || timeMs < 80 || timeMs > 600000) return;
+      this._lastMoveMs = Math.round(timeMs);
+      this._times.push(this._lastMoveMs);
+      if (this._times.length > 60) this._times.shift();
+    }
+
+    getLastMoveMs() {
+      return this._lastMoveMs;
+    }
+
+    getSummary() {
+      const n = this._times.length;
+      if (n < 1) {
+        return {
+          samples: 0,
+          label: 'Menunggu data',
+          color: '#94a3b8',
+          avgMs: null,
+          lastMs: null,
+          cv: null,
+          riskScore: null
+        };
+      }
+      const avgMs = Math.round(this._times.reduce((a, b) => a + b, 0) / n);
+      let cv = null;
+      let stdMs = 0;
+      if (n >= 2 && avgMs > 0) {
+        const variance = this._times.reduce((a, b) => a + Math.pow(b - avgMs, 2), 0) / n;
+        stdMs = Math.sqrt(variance);
+        cv = stdMs / avgMs;
+      }
+
+      // Local heuristic score (0..100) from timing flatness & robotic fast consistency
+      let risk = null;
+      let label = `Mengumpulkan data (${n}/4)`;
+      let color = '#94a3b8';
+
+      if (n >= 4 && cv !== null) {
+        // Humans typically have higher timing variance (CV >= 0.45)
+        // Very flat, uniform sub-2.5s pacing looks more automated
+        let r = 20;
+        if (cv < 0.22) r += 45;
+        else if (cv < 0.35) r += 25;
+        else if (cv >= 0.55) r -= 12;
+
+        if (avgMs < 1100 && cv < 0.35) r += 22;
+        else if (avgMs < 2000 && cv < 0.28) r += 15;
+
+        const fastRatio = this._times.filter(t => t >= 250 && t <= 1600).length / n;
+        if (fastRatio >= 0.75 && cv < 0.30) r += 12;
+
+        risk = Math.max(5, Math.min(95, Math.round(r)));
+
+        if (risk >= 68) {
+          label = 'Indikasi pola bot?';
+          color = '#f87171';
+        } else if (risk >= 45) {
+          label = 'Cepat & konsisten';
+          color = '#fbbf24';
+        } else {
+          label = 'Tampak murni';
+          color = '#4ade80';
+        }
+      }
+
+      return {
+        samples: n,
+        label,
+        color,
+        avgMs,
+        lastMs: this._lastMoveMs,
+        cv,
+        riskScore: risk
+      };
+    }
+  }
+
+  // =========================================================================
   // 8. EngineManager — Online API Race (ChessDB + StockfishOnline)
   // =========================================================================
   class EngineError extends Error {
@@ -3422,6 +3515,7 @@
       this._onAutoDisabled = typeof callbacks.onAutoDisabled === 'function' ? callbacks.onAutoDisabled : null;
       this._isMyClockRunning = typeof callbacks.isMyClockRunning === 'function' ? callbacks.isMyClockRunning : null;
       this._getLiveAccuracy = typeof callbacks.getLiveAccuracy === 'function' ? callbacks.getLiveAccuracy : null;
+      this._getOpponentLastMoveMs = typeof callbacks.getOpponentLastMoveMs === 'function' ? callbacks.getOpponentLastMoveMs : null;
       this._gameAccDrift = (Math.random() - 0.5) * 6; // ±3% natural per-game variance
       this._enabled = false;
       this._busy = false;
@@ -3575,17 +3669,35 @@
     _elementAtPoint(x, y) {
       const panel = document.getElementById('cv-panel');
       const popup = document.getElementById('cv-popup');
-      const prevPanelPE = panel ? panel.style.pointerEvents : '';
-      const prevPopupPE = popup ? popup.style.pointerEvents : '';
-      if (panel) panel.style.pointerEvents = 'none';
-      if (popup) popup.style.pointerEvents = 'none';
+      const pill = document.getElementById('cv-pill');
+      const saved = [];
+      const hidePE = (el) => {
+        if (!el) return;
+        saved.push([el, el.style.pointerEvents, el.style.visibility]);
+        el.style.pointerEvents = 'none';
+      };
+      hidePE(panel);
+      hidePE(popup);
+      hidePE(pill);
       try {
-        return document.elementFromPoint(x, y);
+        let el = document.elementFromPoint(x, y);
+        // Extra safety: if an overlay child still intercepts the point, temporarily ignore it
+        let guard = 0;
+        while (el && el.closest && el.closest('#cv-panel') && guard < 4) {
+          guard++;
+          const hit = el;
+          saved.push([hit, hit.style.pointerEvents, hit.style.visibility]);
+          hit.style.pointerEvents = 'none';
+          el = document.elementFromPoint(x, y);
+        }
+        return el;
       } catch (_) {
         return null;
       } finally {
-        if (panel) panel.style.pointerEvents = prevPanelPE;
-        if (popup) popup.style.pointerEvents = prevPopupPE;
+        for (let i = saved.length - 1; i >= 0; i--) {
+          const [el, pe] = saved[i];
+          el.style.pointerEvents = pe;
+        }
       }
     }
 
@@ -3663,45 +3775,54 @@
       return landed === expectedPiece;
     }
 
-    // ---------- Pre-move delay scaled naturally to clock & position ----------
+    // ---------- Pre-move delay: faster clock tiers + subtle opponent mirroring ----------
     _computePreMoveDelay(clockSeconds, context = null, errorType = 'best') {
       if (!this._settings.get().humanTiming) return 0;
       const hasClock = clockSeconds !== null && Number.isFinite(clockSeconds);
       const clk = hasClock ? clockSeconds : 120;
 
-      // Very low clock: quick human reflex so we don't flag
-      if (clk <= 10) return Math.round(this._rand(0, 45));
-      if (clk <= 20) return Math.round(this._rand(40, 180));
+      // Clock tiers per user spec:
+      // <= 15s: reflex | <= 35s (30 detik): super cepat batas manusia
+      // <= 70s (1 menit): cepat | <= 120s: sedang | > 120s (2 menit+): santai
+      if (clk <= 15) return Math.round(this._rand(0, 35));
 
-      // Skewed distribution so most moves are brisk with occasional deeper thinks
       const u = Math.pow(Math.random(), 1.35);
-      let minMs = 260, maxMs = 1150;
-      if (clk <= 40) { minMs = 110; maxMs = 420; }
-      else if (clk <= 75) { minMs = 200; maxMs = 760; }
-      else if (clk <= 180) { minMs = 300; maxMs = 1350; }
-      else { minMs = 420; maxMs = 2400; }
+      let minMs = 85, maxMs = 290;
+      if (clk <= 35) { minMs = 25; maxMs = 110; }        // 30s: super cepat batas manusia
+      else if (clk <= 70) { minMs = 85; maxMs = 290; }   // 1m: cepat
+      else if (clk <= 120) { minMs = 160; maxMs = 520; } // 1-2m: sedang
+      else { minMs = 340; maxMs = 1350; }                // >2m: santai
 
       let delay = minMs + u * (maxMs - minMs);
+
+      // Subtle mirroring of opponent's last move pace (22%-32% blend, never 100%)
+      const oppMs = this._getOpponentLastMoveMs ? this._getOpponentLastMoveMs() : null;
+      if (oppMs !== null && Number.isFinite(oppMs) && oppMs > 120 && clk > 35) {
+        const clampedOpp = Math.min(maxMs * 1.45, Math.max(minMs * 0.8, oppMs));
+        const mirrorWeight = this._rand(0.22, 0.32);
+        delay = delay * (1 - mirrorWeight) + clampedOpp * mirrorWeight;
+      }
 
       // Adjust by position feel
       const level = context && context.level ? context.level : 'moderate';
       if (context && context.isForced) delay *= 0.25;
       else if (context && context.hasRecapture && level !== 'critical') delay *= 0.45;
-      else if (level === 'simple') delay *= 0.65;
-      else if (level === 'complex') delay *= 1.25;
-      else if (level === 'critical') delay *= 1.4;
+      else if (level === 'simple') delay *= 0.72;
+      else if (level === 'complex') delay *= 1.18;
+      else if (level === 'critical') delay *= 1.28;
 
       // Slight extra hesitation on intentional imperfect moves
-      if (errorType === 'inaccuracy') delay *= this._rand(1.05, 1.35);
-      else if (errorType === 'mistake' || errorType === 'blunder') delay *= this._rand(1.15, 1.55);
+      if (errorType === 'inaccuracy') delay *= this._rand(1.04, 1.22);
+      else if (errorType === 'mistake' || errorType === 'blunder') delay *= this._rand(1.10, 1.35);
 
-      // Occasional "double-check / ragu" pause when clock is comfortable
-      if (clk > 45 && !(context && context.isForced) && Math.random() < 0.16) {
-        delay += this._rand(220, Math.min(1100, clk * 8));
+      // Occasional brief hesitation only when clock > 2 min (santai) or > 70s
+      if (clk > 120 && !(context && context.isForced) && Math.random() < 0.14) {
+        delay += this._rand(180, 680);
+      } else if (clk > 70 && !(context && context.isForced) && Math.random() < 0.08) {
+        delay += this._rand(90, 260);
       }
 
-      // Never spend more than ~5% of remaining clock on one pre-move pause
-      const hardCap = hasClock ? Math.max(120, Math.min(3600, clk * 50)) : 2800;
+      const hardCap = clk <= 35 ? 120 : (clk <= 70 ? 360 : (clk <= 120 ? 720 : 2100));
       return Math.round(Math.max(0, Math.min(hardCap, delay)));
     }
 
@@ -4463,6 +4584,17 @@
         + '<span>Top-1: —</span><span>ACPL: —</span><span>Ritme: —</span>'
         + '</div>'
         + '</div>'
+
+        // Status Musuh Card (observasional lokal)
+        + '<div style="background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.08);border-radius:11px;padding:8px 11px;">'
+        + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">'
+        + '<div style="font:800 9.5px system-ui;color:#e2e8f0;letter-spacing:.6px;">STATUS MUSUH <span style="color:#64748b;font-weight:600;">(estimasi lokal)</span></div>'
+        + '<span id="cv-opp-label" style="font:700 10px system-ui;color:#94a3b8;">Menunggu data</span>'
+        + '</div>'
+        + '<div id="cv-opp-metrics" style="display:flex;justify-content:space-between;font:600 9.5px system-ui;color:#94a3b8;">'
+        + '<span>Avg: —</span><span>Last: —</span><span>CV: —</span><span>n: 0</span>'
+        + '</div>'
+        + '</div>'
         + '</div>'
 
         // ===== VIEW 2: SETTINGS (Elo, Title Badge, Opacity, Thickness, Arrow Colors, Human Timing) =====
@@ -4820,6 +4952,23 @@
         const bld = summary.blunderRatePct !== null ? `${summary.blunderRatePct}%` : '—';
         const cv = summary.timeCv !== null ? `${Math.round(summary.timeCv * 100)}%` : '—';
         metricsEl.innerHTML = `<span>T1: ${t1}</span><span>ACPL: ${acpl}</span><span>Bld: ${bld}</span><span>CV: ${cv}</span>`;
+      }
+    }
+
+    updateOpponentCheck(summary) {
+      const labelEl = this._popup.querySelector('#cv-opp-label');
+      const metricsEl = this._popup.querySelector('#cv-opp-metrics');
+      if (!summary) return;
+      if (labelEl) {
+        labelEl.textContent = summary.label;
+        labelEl.style.color = summary.color;
+      }
+      if (metricsEl) {
+        const fmtSec = (ms) => ms !== null ? `${(ms / 1000).toFixed(1)}s` : '—';
+        const avg = fmtSec(summary.avgMs);
+        const last = fmtSec(summary.lastMs);
+        const cv = summary.cv !== null ? `${Math.round(summary.cv * 100)}%` : '—';
+        metricsEl.innerHTML = `<span>Avg: ${avg}</span><span>Last: ${last}</span><span>CV: ${cv}</span><span>n: ${summary.samples}</span>`;
       }
     }
 
@@ -5307,12 +5456,14 @@
   const boardDetector = new BoardDetector(errors);
   const fenManager = new FenManager(chessCore, errors);
   const humanCheck = new HumanCheckAnalyzer();
+  const opponentCheck = new OpponentCheckAnalyzer();
   const engineManager = new EngineManager();
   engineManager.setChessCore(chessCore);
   const analysisManager = new AnalysisManager(chessCore, engineManager, settings, cleanup, errors);
   const autoMove = new AutoMoveController(boardDetector, chessCore, settings, cleanup, errors, {
     isMyClockRunning: () => boardDetector.isMyClockRunning(),
     getLiveAccuracy: () => humanCheck.getSummary(),
+    getOpponentLastMoveMs: () => opponentCheck.getLastMoveMs(),
     onAutoDisabled: () => {
       settings.update({ autoMove: false });
       ui.updateAutoMoveButton('Auto: ERR');
@@ -5330,6 +5481,7 @@
   let loopTimer = 0;
   let retryTimer = 0;
   let myTurnStartedAt = null;
+  let oppTurnStartedAt = null;
   let pendingAutoMove = null;
   let lastAutoPlayAt = 0;
   let autoPlayTimer = 0;
@@ -5342,6 +5494,7 @@
     onRefreshStats: () => {
       ui.updateMoveHistory(fenManager.getMoveHistory());
       ui.updateHumanCheck(humanCheck.getSummary());
+      ui.updateOpponentCheck(opponentCheck.getSummary());
       ui.updatePersona(analysisManager.getPersona());
       ui.updateClock(boardDetector.readMyClockSeconds());
       ui.updateOutcome(lastOutcomeKey ? lastOutcomeKey.split(':')[0] : null, sessionWld);
@@ -5350,6 +5503,7 @@
       fenManager.reset();
       boardDetector.resetClockTracking();
       humanCheck.reset();
+      opponentCheck.reset();
       analysisManager.resetCache();
       autoMove.reset();
       autoMove.resetGameErrorBudget();
@@ -5362,9 +5516,11 @@
       lastSilentPlacement = null;
       stableCount = 0;
       myTurnStartedAt = null;
+      oppTurnStartedAt = null;
       ui.clearArrows();
       ui.updateMoveHistory([]);
       ui.updateHumanCheck(humanCheck.getSummary());
+      ui.updateOpponentCheck(opponentCheck.getSummary());
       ui.setStatus('Reset');
       if (!chessCore.isReady()) ensureChessJs().then(() => processBoard(true));
       else cleanup.setTimeout(() => processBoard(true), 120);
@@ -5426,6 +5582,8 @@
         stableCount = 0;
         boardDetector.resetClockTracking();
         autoMove.resetGameErrorBudget();
+        opponentCheck.reset();
+        oppTurnStartedAt = null;
         ui.setStatus('Auto Play: cari game baru…');
       } else {
         // Button might still be rendering — retry shortly
@@ -5530,6 +5688,13 @@
             });
             ui.updateHumanCheck(humanCheck.getSummary());
             myTurnStartedAt = null;
+            if (!oppTurnStartedAt) oppTurnStartedAt = Date.now();
+          } else {
+            if (oppTurnStartedAt) {
+              opponentCheck.recordOpponentMove(Date.now() - oppTurnStartedAt);
+              ui.updateOpponentCheck(opponentCheck.getSummary());
+            }
+            oppTurnStartedAt = null;
           }
         }
         lastSilentPlacement = placement;
@@ -5547,7 +5712,7 @@
       } else {
         // Retry queued auto-move automatically once popup is closed / unblocked
         if (autoMove.isEnabled() && pendingAutoMove && pendingAutoMove.placement === placement && !autoMove.isBusy()) {
-          if (!ui.isPopupOpen() && !ui.isDragging() && boardDetector.isMyClockRunning()) {
+          if (!ui.isDragging() && boardDetector.isMyClockRunning()) {
             autoMove.execute(pendingAutoMove.uci, pendingAutoMove.fen, currentClock, pendingAutoMove.context || null, pendingAutoMove.errorType || 'best').then(ok => {
               if (ok && pendingAutoMove && pendingAutoMove.placement === placement) {
                 pendingAutoMove = null;
@@ -5585,6 +5750,13 @@
         });
         ui.updateHumanCheck(humanCheck.getSummary());
         myTurnStartedAt = null;
+        if (!oppTurnStartedAt) oppTurnStartedAt = Date.now();
+      } else {
+        if (oppTurnStartedAt) {
+          opponentCheck.recordOpponentMove(Date.now() - oppTurnStartedAt);
+          ui.updateOpponentCheck(opponentCheck.getSummary());
+        }
+        oppTurnStartedAt = null;
       }
     }
 
@@ -5643,7 +5815,7 @@
         ui.setStatus(`Giliranmu • ${gambitHit.name}${gClk}`);
         if (autoMove.isEnabled() && boardDetector.isMyClockRunning(liveClockSec, oppClockSec)) {
           pendingAutoMove = { uci: gambitHit.move, fen: sync.fen, placement, rank: 0, winDrop: 0, errorType: 'trap', context: null };
-          if (!ui.isPopupOpen() && !ui.isDragging()) {
+          if (!ui.isDragging()) {
             autoMove.execute(gambitHit.move, sync.fen, liveClockSec, null, 'trap').then(ok => {
               if (ok && pendingAutoMove && pendingAutoMove.placement === placement) {
                 pendingAutoMove = null;
@@ -5734,7 +5906,7 @@
         ui.setStatus(`Giliranmu • ${tagMap[errType]}${clkStr}`);
       }
       pendingAutoMove = { uci: chosenMove, fen: sync.fen, placement, rank: choice ? choice.rank : 0, winDrop: choice ? choice.winDrop : 0, errorType: errType, context: result.context };
-      if (!ui.isPopupOpen() && !ui.isDragging()) {
+      if (!ui.isDragging()) {
         autoMove.execute(pendingAutoMove.uci, pendingAutoMove.fen, postMyClock, pendingAutoMove.context, pendingAutoMove.errorType).then(ok => {
           if (ok && pendingAutoMove && pendingAutoMove.placement === placement) {
             pendingAutoMove = null;
@@ -5826,6 +5998,7 @@
   if (settings.get().autoMove) autoMove.setEnabled(true);
   ui.updatePersona(analysisManager.getPersona());
   ui.updateHumanCheck(humanCheck.getSummary());
+  ui.updateOpponentCheck(opponentCheck.getSummary());
   ui.updateEngineInfo();
   attachBoardObserver();
   startHeartbeat();
@@ -5874,6 +6047,7 @@
       fen: fenManager.getCurrentFen(),
       moveHistory: fenManager.getMoveHistory(),
       humanCheck: humanCheck.getSummary(),
+      opponentCheck: opponentCheck.getSummary(),
       persona: analysisManager.getPersona(),
       wld: { ...sessionWld },
       engineState: engineManager.connectionState,
